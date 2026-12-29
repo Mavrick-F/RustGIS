@@ -4951,14 +4951,14 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                     let valued_input = f.has_zm();
                     let valued_mask = other.filter(|r| r.has_zm());
                     // Union gives the overlay's geometry a share of the result. Count source
-                    // values lost where its flat overlap cannot take them across vertical systems.
-                    let blocked_mask = valued_mask.filter(|_| matches!(op, Overlay::Union) && !compatible && !valued_input);
+                    // ordinates that cannot fill gaps across vertical systems.
+                    let blocked_mask = valued_mask.filter(|_| matches!(op, Overlay::Union) && !compatible);
                     if valued_input || (compatible && valued_mask.is_some()) || blocked_mask.is_some() {
                         let domain = f.geometry().map_or(Extent::EMPTY, |g| projected_extent(&g));
                         let domain = zone.map_or(domain, |z| domain.union(&merc_extent(&z.poly)));
                         let scope = crate::source_values::search_extent(projected_extent(&piece), domain);
                         if let Some(mask) = blocked_mask {
-                            heights.count_blocked_overlay(&piece, mask, (domain, scope), op.name())?;
+                            zm = heights.restore_with_blocked_overlay(&piece, f, mask, (domain, scope), op.name())?;
                         } else {
                             zm = heights.restore_near(
                                 &piece,

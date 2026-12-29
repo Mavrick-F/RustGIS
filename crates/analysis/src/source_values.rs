@@ -390,6 +390,19 @@ fn overlay_tolerance(domain: Extent) -> f64 {
 }
 
 #[derive(Default)]
+struct RestoreWindow<'a> {
+    extent: Option<Extent>,
+    blocked: Option<&'a Zm>,
+}
+
+fn has_blocked_value(blocked: &Zm, kept: [f64; 2], vertex: usize) -> bool {
+    [blocked.z(), blocked.m()]
+        .into_iter()
+        .zip(kept)
+        .any(|(offered, kept)| !kept.is_finite() && offered.and_then(|values| values.get(vertex)).is_some_and(|v| v.is_finite()))
+}
+
+#[derive(Default)]
 pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
@@ -437,24 +450,19 @@ impl Notices {
         self.restore_in(made, rows, domain, crate::convert::to_plane, tool)
     }
 
-    /// Counts values the overlay could have supplied to a flat Union overlap.
-    pub(crate) fn count_blocked_overlay(
+    /// Union keeps the input's ordinates when the overlay has a different vertical system.
+    /// Look up the blocked source only to report the output vertices where it could fill a gap.
+    pub(crate) fn restore_with_blocked_overlay(
         &mut self,
         made: &Geometry,
+        input: RowRef<'_>,
         mask: RowRef<'_>,
         (domain, scope): (Extent, Extent),
         tool: &str,
-    ) -> Result<(), String> {
-        let Some(blocked) = Self::default().restore_near(made, std::iter::once(mask), domain, scope, tool)? else { return Ok(()) };
-        let [z, m] = [blocked.z(), blocked.m()];
-        for i in 0..blocked.vertices() {
-            if i.is_multiple_of(4096) {
-                crate::control::check()?;
-            }
-            let provided = |list: Option<&[f64]>| list.and_then(|v| v.get(i)).is_some_and(|v| v.is_finite());
-            self.incompatible += usize::from(provided(z) || provided(m));
-        }
-        Ok(())
+    ) -> Result<Option<Zm>, String> {
+        let blocked = Self::default().restore_near(made, std::iter::once(mask), domain, scope, tool)?;
+        let window = RestoreWindow { extent: Some(scope), blocked: blocked.as_ref() };
+        self.restore_rows(made, std::iter::once(input), domain, window, crate::convert::to_plane, tool)
     }
 
     pub(crate) fn restore_near<'a>(
@@ -465,7 +473,8 @@ impl Notices {
         scope: Extent,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_rows(made, rows, domain, Some(scope), crate::convert::to_plane, tool)
+        let window = RestoreWindow { extent: Some(scope), ..RestoreWindow::default() };
+        self.restore_rows(made, rows, domain, window, crate::convert::to_plane, tool)
     }
 
     pub(crate) fn restore_in<'a>(
@@ -476,7 +485,7 @@ impl Notices {
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        self.restore_rows(made, rows, domain, None, project, tool)
+        self.restore_rows(made, rows, domain, RestoreWindow::default(), project, tool)
     }
 
     fn restore_rows<'a>(
@@ -484,7 +493,7 @@ impl Notices {
         made: &Geometry,
         rows: impl Iterator<Item = RowRef<'a>>,
         domain: Extent,
-        scope: Option<Extent>,
+        RestoreWindow { extent: scope, blocked }: RestoreWindow<'_>,
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
@@ -532,6 +541,16 @@ impl Notices {
         }
         let whole_dimensions = whole.as_deref().map_or([false; 2], |zm| [zm.z().is_some(), zm.m().is_some()]);
         if vertices.is_empty() && dimensions == whole_dimensions {
+            if let Some(blocked) = blocked {
+                let kept = whole.as_deref().map_or([None; 2], |zm| [zm.z(), zm.m()]);
+                for i in 0..blocked.vertices() {
+                    if i.is_multiple_of(4096) {
+                        crate::control::check()?;
+                    }
+                    let values = kept.map(|list| list.and_then(|v| v.get(i)).copied().unwrap_or(f64::NAN));
+                    self.incompatible += usize::from(has_blocked_value(blocked, values, i));
+                }
+            }
             return Ok(whole.map(Cow::into_owned));
         }
         let source = (!vertices.is_empty()).then(|| Source::indexed(vertices, tool)).transpose()?;
@@ -583,9 +602,13 @@ impl Notices {
                         missing |= active && !has_old && !at_vertex && value.is_nan();
                     }
                 }
+                // Attribute the loss to the vertical-system mismatch once per point,
+                // even where the input edges could not supply a value either.
+                let incompatible = blocked.is_some_and(|v| has_blocked_value(v, placed.values, ordinal));
                 ordinal += 1;
                 self.interpolated += usize::from(interpolated);
-                self.missing += usize::from(missing);
+                self.incompatible += usize::from(incompatible);
+                self.missing += usize::from(missing && !incompatible);
                 let lost = placed.coincident_loss.into_iter().zip(pinned).any(|(lost, pinned)| lost && pinned.is_none());
                 self.coincident += usize::from(lost);
                 taken.take_values(placed.values, tool)?;
@@ -722,6 +745,35 @@ mod tests {
     }
 
     #[test]
+    fn union_counts_each_blocked_vertex_once_when_input_edges_cannot_supply_values() {
+        let c = Coord::new;
+        let square = |a, b| Geometry::Polygon(vec![vec![vec![c(a, a), c(b, a), c(b, b), c(a, b), c(a, a)]]]);
+        let outer = square(0.0, 10.0);
+        let domain = outer.extent();
+        let inner = square(2.0, 4.0);
+        let scope = search_extent(inner.extent(), domain);
+        let source = source_fixture(outer, Some(vec![10.0; 5]), None);
+        for measure in [None, Some(vec![40.0; 5])] {
+            let mask = source_fixture(inner.clone(), Some(vec![30.0; 5]), measure);
+            let mut notices = Notices::default();
+            let zm = notices
+                .restore_with_blocked_overlay(
+                    &inner,
+                    source.features.row(0).unwrap(),
+                    mask.features.row(0).unwrap(),
+                    (domain, scope),
+                    "Union",
+                )
+                .unwrap()
+                .unwrap();
+            assert!(zm.z().unwrap().iter().all(|v| v.is_nan()));
+            assert!(zm.m().is_none());
+            assert_eq!(notices.incompatible, 5);
+            assert_eq!(notices.missing, 0);
+        }
+    }
+
+    #[test]
     fn overlay_zm_whole_mask_keeps_all_active_dimensions() {
         let c = Coord::new;
         let square = |a, b| Geometry::Polygon(vec![vec![vec![c(a, a), c(b, a), c(b, b), c(a, b), c(a, a)]]]);
@@ -737,7 +789,7 @@ mod tests {
                 &inside,
                 input.features.rows().chain(mask.features.rows()),
                 domain,
-                Some(search_extent(inside.extent(), domain)),
+                RestoreWindow { extent: Some(search_extent(inside.extent(), domain)), ..RestoreWindow::default() },
                 std::convert::identity,
                 "Clip",
             )
