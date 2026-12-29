@@ -2238,6 +2238,33 @@ mod tests {
     }
 
     #[test]
+    fn only_losing_the_input_layer_blocks_run_with_a_namesake_table() {
+        for name in ["People", "09001"] {
+            for local in [true, false] {
+                let mut app = places_model();
+                app.run("map.duplicate", json!({"name":"Second"})).unwrap();
+                app.session.project.active_map = usize::from(!local);
+                app.run("layer.rename", json!({"layer":"Cities","name":name})).unwrap();
+                let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
+                app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+                app.session.project.active_map = 0;
+                open(&mut app, Some("Places")).unwrap();
+                app.mb.edit();
+                app.mb.graph.nodes[0].layer = Some(name.into());
+                if local {
+                    let id = app.session.map().layer_by_name(name).unwrap().id;
+                    app.run("layer.remove", json!({"layer":id})).unwrap();
+                } else {
+                    app.run("map.remove", json!({"name":"Second"})).unwrap();
+                }
+                follow_layer_renames(&mut app);
+                let check = app.mb.bindings.check_run(&app.mb.graph, &app.session, |_, _| {});
+                assert_eq!(check.is_err(), local, "{name}, local={local}: {check:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_local_table_input_survives_a_temporary_namesake() {
         for name in ["People", "09001"] {
             let mut app = places_model();

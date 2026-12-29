@@ -100,6 +100,8 @@ pub(super) struct Bindings {
     pub(super) nodes: NodeBindings,
     table_names: HashSet<String>,
     table_ids: HashSet<u32>,
+    /// Only layers on the active map can shadow a standalone table.
+    local_layers: HashSet<u64>,
     layer_revision: Option<u64>,
 }
 
@@ -196,6 +198,10 @@ impl Bindings {
         let project = &session.project;
         let live = project.maps.iter().flat_map(|m| &m.layers).map(|l| (l.instance_id(), l.name.clone())).collect();
         // A table may disappear between the rename and the next designer frame.
+        let prior_local = std::mem::take(&mut self.local_layers);
+        if !project.tables.is_empty() {
+            self.local_layers.extend(session.map().layers.iter().map(|l| l.instance_id()));
+        }
         let tables = project.tables.iter().map(|t| t.name.to_ascii_lowercase()).collect();
         let prior_ids = std::mem::replace(&mut self.table_ids, project.tables.iter().map(|t| t.id).collect());
         let prior_tables = std::mem::replace(&mut self.table_names, tables);
@@ -254,6 +260,7 @@ impl Bindings {
             .filter(|name| matches!(self.saved_revisions.get(&project.model_revision(name)), Some(InputRevision::Current)))
             .and_then(|name| project.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
             .and_then(|m| m.graph.as_ref());
+        let was_table = |name: &str| prior_tables.contains(name) || name.trim().parse::<u32>().is_ok_and(|id| prior_ids.contains(&id));
         let mut vanished = HashSet::new();
         let mut ambiguous = HashSet::new();
         for (&id, old) in &previous {
@@ -276,6 +283,11 @@ impl Bindings {
                     candidates.entry(old).or_insert_with(Vec::new).push(new.clone());
                 }
                 None => {
+                    // An input that resolved to a table cannot have lost a layer
+                    // on another map. Check the old snapshot, before either changed.
+                    if !prior_local.contains(&id) && was_table(&old.to_ascii_lowercase()) {
+                        continue;
+                    }
                     // A surviving namesake is not evidence that an input belonged to
                     // it. Remember the disappeared identity even when the name lives on.
                     // If several vanished, never choose one by iteration order.
@@ -289,7 +301,6 @@ impl Bindings {
             // A canvas-only choice has no saved graph to disambiguate it. Both
             // snapshots must identify a single layer, even if a map disappeared.
             let mut changes = HashMap::new();
-            let was_table = |name: &str| prior_tables.contains(name) || name.trim().parse::<u32>().is_ok_and(|id| prior_ids.contains(&id));
             for (old, names) in &candidates {
                 if was_table(old) {
                     ambiguous.insert(old.clone());
