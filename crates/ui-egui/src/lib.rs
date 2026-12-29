@@ -4280,7 +4280,7 @@ impl RustGisApp {
                 if georef_asking && !save_asking && !model_asking {
                     georef_held += paths.len();
                 } else {
-                    held += 1;
+                    held += paths.len();
                 }
                 continue;
             }
@@ -4318,6 +4318,37 @@ impl RustGisApp {
             } else {
                 let names = paths.iter().map(|p| p.display().to_string()).collect();
                 assistantpictures::attach_paths(self, names);
+            }
+            return Ok(Value::Null);
+        }
+        if purpose == "data" && paths.len() > 1 {
+            // A Shapefile reads its companions itself. Group by the full path without
+            // folding the stem's case, since differently cased files can be distinct.
+            let shapes: std::collections::HashSet<_> = paths
+                .iter()
+                .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("shp")))
+                .map(|path| path.with_extension(""))
+                .collect();
+            for path in paths {
+                let companion = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ["dbf", "shx", "prj", "cpg", "cst"].iter().any(|part| ext.eq_ignore_ascii_case(part)));
+                if companion && shapes.contains(&path.with_extension("")) {
+                    continue;
+                }
+                let path = path.display().to_string();
+                let mark = self.session.notice_mark();
+                // Imports that open a separate form or replace the project must be picked alone.
+                if !layerchooser::waits_for_the_open(&path) {
+                    let text = i18n::fmt("{file} wasn't opened. Choose it on its own.", &[("file", &path)]);
+                    self.session.notify(text, true);
+                } else if let Err(error) = layerchooser::add_file(self, &path) {
+                    let text = Session::redacted(&error);
+                    if !self.session.notices_since(mark).iter().any(|notice| notice.error && notice.text == text.as_str()) {
+                        self.session.notify_redacted(text, true);
+                    }
+                }
             }
             return Ok(Value::Null);
         }
@@ -18015,15 +18046,47 @@ mod desktop_path_picker_tests {
     #[test]
     fn data_paths_open_through_add_data() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("points.csv");
+        let first = dir.path().join("points.csv");
+        let second = dir.path().join("more-points.csv");
+        let project = dir.path().join("other.rgis");
         let points = "name,lon,lat\nA,1,2\n";
-        std::fs::write(&path, points).unwrap();
+        std::fs::write(&first, points).unwrap();
+        std::fs::write(&second, points).unwrap();
         let (mut app, inbox, asked) = app_with_path_picker();
         app.run("ui.addData", Value::Null).unwrap();
         assert_eq!(*asked.lock().unwrap(), ["data"]);
-        inbox.lock().unwrap().push(PickedPaths::new("data", vec![path]));
-        app.take_picked_paths(&egui::Context::default());
-        assert!(app.session.map().layers.iter().any(|layer| layer.name == "points"), "{:?}", app.session.notices);
+        inbox.lock().unwrap().push(PickedPaths::new("data", vec![first, project, second]));
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+        output.textures_delta.clear();
+        for name in ["points", "more-points"] {
+            assert!(app.session.map().layers.iter().any(|layer| layer.name == name), "{name}: {:?}", app.session.notices);
+        }
+        assert!(app.session.notices.iter().any(|notice| notice.error && notice.text.contains("other.rgis")));
+        assert_eq!(app.session.project.name, "World Atlas");
+    }
+
+    #[test]
+    fn a_data_pick_opens_each_shapefile_once_and_keeps_standalone_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let shape = dir.path().join("places.shp");
+        let index = dir.path().join("places.shx");
+        let attributes = dir.path().join("places.dbf");
+        let table = dir.path().join("table.dbf");
+        const ROW: &[u8] = include_bytes!("../../engine/testdata/reading-losses/shp-row.dbf");
+        std::fs::write(&shape, include_bytes!("../../engine/testdata/reading-losses/shp-point-xy.shp")).unwrap();
+        std::fs::write(&index, include_bytes!("../../engine/testdata/reading-losses/shp-point-xy.shx")).unwrap();
+        std::fs::write(&attributes, ROW).unwrap();
+        std::fs::write(&table, ROW).unwrap();
+        let (mut app, inbox, _) = app_with_path_picker();
+        app.run("ui.addData", Value::Null).unwrap();
+        inbox.lock().unwrap().push(PickedPaths::new("data", vec![attributes, index, shape, table]));
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.ui.choosing.len(), 1);
+        assert!(!app.session.map().layers.iter().any(|layer| layer.name == "places"));
+        assert!(!app.session.project.tables.iter().any(|table| table.name == "places"));
+        assert!(app.session.project.tables.iter().any(|table| table.name == "table"), "{:?}", app.session.notices);
+        assert!(!app.session.notices.iter().any(|notice| notice.error), "{:?}", app.session.notices);
     }
 
     #[test]
@@ -18168,6 +18231,10 @@ mod desktop_path_picker_tests {
         app.take_picked_paths(&egui::Context::default());
         assert_eq!(app.session.project.name, before, "the project path waits for the model question");
         assert!(app.session.notices.iter().any(|notice| notice.text.contains("Another file wasn't opened")), "{:?}", app.session.notices);
+        let files = vec!["a.csv".into(), "b.csv".into(), "c.csv".into()];
+        inbox.lock().unwrap().push(PickedPaths::new("data", files));
+        app.take_picked_paths(&egui::Context::default());
+        assert!(app.session.notices.iter().any(|notice| notice.text.contains("3 other files weren't opened")), "{:?}", app.session.notices);
     }
 
     #[test]

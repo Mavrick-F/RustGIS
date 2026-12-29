@@ -153,7 +153,7 @@ mod desktop {
         match word {
             "project" => (with_filter(dialog, &crate::open_filter(), &crate::open_extensions()), false),
             "startupProject" => (with_filter(dialog, crate::tl!("RustGIS project"), &["rgis", "rgisx"]), false),
-            "data" => (with_filter(dialog, crate::tl!("Vector and raster data"), &crate::add_data_extensions()), false),
+            "data" => (with_filter(dialog, crate::tl!("Vector and raster data"), &crate::add_data_extensions()), true),
             "shapefile" => (with_filter(dialog, crate::tl!("Shapefile"), SHAPEFILE), false),
             "text" => (with_filter(dialog, crate::tl!("Delimited text and spreadsheets"), DELIMITED), false),
             "dxf" => (with_filter(dialog, crate::tl!("DXF drawing"), DXF), false),
@@ -187,6 +187,12 @@ mod desktop {
             }
             _ => (with_filter(dialog, crate::tl!("Vector and raster data"), &crate::add_data_extensions()), false),
         }
+    }
+
+    #[test]
+    fn add_data_picker_allows_several_files() {
+        assert!(async_dialog("data").1);
+        assert!(!async_dialog("project").1);
     }
 
     fn dialog_with(prompt: &Prompt, all_files: bool) -> rfd::AsyncFileDialog {
