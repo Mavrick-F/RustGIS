@@ -3711,6 +3711,16 @@ enum ClipMask {
 /// batch. Small in tests, so they cross from one batch to the next.
 const CLIP_BATCH: usize = if cfg!(test) { 16 } else { 4096 };
 
+/// How many results can wait for the writer with their source-zone lists. Leave the rest of
+/// scratch to the cuts and their working state. One result can use the one-row worker allowance.
+fn zone_result_batch(default: usize, zones: usize, budget: usize) -> usize {
+    if zones == 0 {
+        return default;
+    }
+    let row_bytes = rustgis_data::memory::allocation_block(zones.saturating_mul(size_of::<usize>()));
+    default.min((budget / 4 / row_bytes).max(1))
+}
+
 /// The most multi-mask unions one thread of Clip keeps for features that meet the same masks.
 const MAX_CACHED_MASKS: usize = 8;
 
@@ -4132,8 +4142,11 @@ fn clip_on_with_budget(
         if counted {
             crate::control::begin(input_rows.len().saturating_mul(2));
         }
-        // In batches, so the clipped features held before they're added to the output stay few.
-        for batch in input_rows.chunks(most_threads.saturating_mul(CLIP_BATCH)) {
+        // A compatible mask can supply values, so each result keeps its crossing mask indices.
+        // Limit how many lists can wait for the writer in addition to the workers' scratch.
+        let retained_zones = if compatible { masks.len() } else { 0 };
+        let batch_len = zone_result_batch(most_threads.saturating_mul(CLIP_BATCH), retained_zones, crate::parallel::scratch_budget());
+        for batch in input_rows.chunks(batch_len) {
             let unions = crate::parallel::try_map_on(
                 batch,
                 most_threads,
@@ -4264,7 +4277,8 @@ fn clip_on_with_budget(
                         let sources = (compatible || ds.features.row(r).is_some_and(|f| f.has_zm())).then(|| {
                             let domain =
                                 crossing.iter().filter_map(|&i| masks.get(i)).fold(projected_extent(&shape), |e, (_, mask)| e.union(mask));
-                            (domain, crossing.into_owned())
+                            let masks = if compatible { crossing.into_owned().into_boxed_slice() } else { Box::default() };
+                            (domain, masks)
                         });
                         (part, sliver, overlaid, sources)
                     }))
@@ -4275,8 +4289,12 @@ fn clip_on_with_budget(
                 slivers += usize::from(sliver);
                 rounded += usize::from(overlaid);
                 let zm = if f.has_zm() || compatible {
-                    let Some(own) = f.geometry() else { continue };
-                    let (domain, masks_used) = sources.unwrap_or_else(|| (projected_extent(&own), near_of(&own).0));
+                    let own =
+                        f.geometry().ok_or_else(|| format!("Clip: input feature {} is missing the geometry used for its cut", f.id()))?;
+                    let (domain, masks_used) = sources.unwrap_or_else(|| {
+                        let masks = if compatible { near_of(&own).0.into_boxed_slice() } else { Box::default() };
+                        (projected_extent(&own), masks)
+                    });
                     let others = masks_used.iter().filter_map(|&i| mask_sources.get(i)).filter_map(|&r| clip_ds.features.row(r));
                     heights.restore(&c, std::iter::once(f).chain(others.filter(|_| compatible)), domain, "Clip")?
                 } else {
@@ -4407,17 +4425,25 @@ fn outside_each<'a>(
     mut each: impl FnMut(usize, Option<Option<Outside<'a>>>) -> Result<(), String>,
 ) -> Result<(), String> {
     let threads = geometry_threads(input_rows.len(), threads, || overlay_scratch(ds, input_rows, zones, near, false, written))?;
-    crate::parallel::try_map_runs_on(
-        input_rows,
-        threads,
-        || (),
-        |_, _, &r| {
-            Ok::<_, String>(ds.features.row(r)
-                .and_then(|f| f.geometry().map(|g| outside(&g, zones, near, written, mask_values || f.has_zm())))
-                .transpose()?)
-        },
-        |&r, rest| each(r, rest),
-    )
+    let retained_zones = if mask_values || crate::source_values::has_values(ds) { zones.len() } else { 0 };
+    let batch_len = zone_result_batch(usize::MAX, retained_zones, crate::parallel::scratch_budget());
+    for batch in input_rows.chunks(batch_len) {
+        crate::parallel::try_map_runs_on(
+            batch,
+            threads,
+            || (),
+            |_, _, &r| {
+                Ok::<_, String>(
+                    ds.features
+                        .row(r)
+                        .and_then(|f| f.geometry().map(|g| outside(&g, zones, near, written, mask_values || f.has_zm())))
+                        .transpose()?,
+                )
+            },
+            |&r, rest| each(r, rest),
+        )?;
+    }
+    Ok(())
 }
 
 /// An overlay polygon: its row in the overlay layer, its extent and its polygons in the analysis
@@ -4750,7 +4776,7 @@ struct Outside<'a> {
     geometry: Geometry,
     overlaid: bool,
     /// The cutting zones, kept when the result needs its ordinates restored.
-    hit: Vec<&'a Zone>,
+    hit: Box<[&'a Zone]>,
 }
 
 /// A feature's part outside every zone, as [`part`] gives it, for tools that keep only that (Erase,
@@ -4768,12 +4794,12 @@ fn outside<'a>(
     keep_hits: bool,
 ) -> Result<Option<Outside<'a>>, crate::control::Cancelled> {
     if polygon_not_finite(g) {
-        return Ok(Some(Outside { geometry: g.clone(), overlaid: false, hit: Vec::new() }));
+        return Ok(Some(Outside { geometry: g.clone(), overlaid: false, hit: Box::default() }));
     }
     let ext = g.extent();
     let near: Vec<&Zone> = meeting(g, &ext, zones, index).into_iter().filter_map(|zi| zones.get(zi)).collect();
     if near.is_empty() {
-        return Ok(Some(Outside { geometry: g.clone(), overlaid: false, hit: Vec::new() }));
+        return Ok(Some(Outside { geometry: g.clone(), overlaid: false, hit: Box::default() }));
     }
     // The feature as the cut takes it: overlapping parts unioned, for the tests and the cut alike.
     let whole = dissolved(g);
@@ -4788,7 +4814,11 @@ fn outside<'a>(
         near.into_iter().filter(|z| (points && meet_at_a_pole(poles(&ext), poles(&z.ext))) || z.poly.intersects(&geo_g)).collect()
     };
     let rest = rest_outside(g, &whole, &hit, &zones_first(g, &hit, written))?;
-    Ok(rest.map(|(geometry, overlaid)| Outside { geometry, overlaid, hit: if keep_hits { hit } else { Vec::new() } }))
+    Ok(rest.map(|(geometry, overlaid)| Outside {
+        geometry,
+        overlaid,
+        hit: if keep_hits { hit.into_boxed_slice() } else { Box::default() },
+    }))
 }
 
 /// [`with_zones`] with the zones' polygons first, for Update, which writes them whole: where the
@@ -14701,7 +14731,127 @@ mod tests {
     }
 
     #[test]
-    fn overlay_zm_review_keeps_coincident_points_in_order() {
+    fn overlay_batches_keep_cutting_zone_lists_within_scratch() {
+        let zone_count = 100_000;
+        let row_bytes = rustgis_data::memory::allocation_block(zone_count * size_of::<usize>());
+        let budget = 256 << 20;
+        let batch = zone_result_batch(4096, zone_count, budget);
+        assert!(batch * row_bytes <= budget / 4, "{batch} rows need {} bytes", batch * row_bytes);
+        assert_eq!(zone_result_batch(4096, 0, budget), 4096);
+        assert_eq!(zone_result_batch(4096, zone_count, 1), 1);
+    }
+
+    #[test]
+    fn trace_counts_empty_values_when_valued_and_flat_lines_join() {
+        use rustgis_data::loss::LossCode;
+
+        let c = Coord::new;
+        let mut starts = Dataset::new("starts", GeometryType::Point, vec![]);
+        starts.push_next(Some(Geometry::Point(c(0.0, 0.0))), vec![]);
+        for (first_valued, second_valued) in [(true, false), (true, true), (false, false)] {
+            let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+            for (lo, hi, valued) in [(0.0, 0.001, first_valued), (0.001, 0.002, second_valued)] {
+                let g = Geometry::Line(vec![vec![c(lo, 0.0), c(hi, 0.0)]]);
+                if valued {
+                    let zm = Zm::new(Some(vec![0.0, -8.0]), Some(vec![12.0, 5.0])).unwrap();
+                    lines.push_next_shape(Some(Shape::with_zm(g, zm).unwrap()), vec![]);
+                } else {
+                    lines.push_next(Some(g), vec![]);
+                }
+            }
+            let inputs = Map(HashMap::from([("lines".into(), lines), ("starts".into(), starts.clone())]));
+            let result =
+                crate::run("traceNetwork", &inputs, &serde_json::json!({"network":"lines","starts":"starts","direction":"connected"}))
+                    .unwrap();
+            let said = result.losses.iter().filter(|l| l.code == LossCode::DroppedZm).collect::<Vec<_>>();
+            if first_valued && !second_valued {
+                assert!(matches!(&said[..], [l] if l.text.contains("2 point(s)")), "{said:?}");
+            } else {
+                assert!(said.is_empty(), "{said:?}");
+            }
+            let Output::Layer(layer) = result.output else { panic!("expected a vector layer") };
+            assert_eq!(layer.features.len(), 1);
+            let values = layer.features.zm(0);
+            if first_valued {
+                let values = values.unwrap();
+                let missing = if second_valued { 0 } else { 2 };
+                for ordinates in [values.z().unwrap(), values.m().unwrap()] {
+                    assert_eq!(ordinates.len(), 4);
+                    assert_eq!(ordinates.iter().filter(|v| v.is_nan()).count(), missing);
+                }
+            } else {
+                assert!(values.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_retains_each_features_values_in_mixed_vertical_systems() {
+        use rustgis_data::crs_block::CrsBlock;
+        use rustgis_data::loss::LossCode;
+
+        let make = |name: &str, x, z, m, system| {
+            let c = Coord::new;
+            let mut source = Dataset::new(name, GeometryType::Polygon, vec![]);
+            source.record_vertical(Some(system));
+            let ring = vec![c(x, 0.0), c(x + 1.0, 0.0), c(x + 1.0, 1.0), c(x, 1.0), c(x, 0.0)];
+            let g = Geometry::Polygon(vec![vec![ring]]);
+            let values = Zm::new(Some(vec![z; 5]), Some(vec![m; 5])).unwrap();
+            source.push_next_shape(Some(Shape::with_zm(g, values).unwrap()), vec![]);
+            source
+        };
+        let sources = Map(HashMap::from([
+            ("input".into(), make("input", 0.0, -5.0, 8.0, CrsBlock::of_epsg(5703).unwrap())),
+            ("other".into(), make("other", 4.0, 20.0, 3.0, CrsBlock::ellipsoidal())),
+        ]));
+        for (id, parameter) in [("union", "overlay"), ("symmetricalDifference", "overlay"), ("update", "update")] {
+            let result = crate::run(id, &sources, &serde_json::json!({"input":"input",parameter:"other"})).unwrap();
+            assert_eq!(result.losses.iter().filter(|loss| loss.code == LossCode::DroppedVerticalCrs).count(), 1, "{id}");
+            assert!(!result.losses.iter().any(|loss| loss.code == LossCode::DroppedZm), "{id}: {:?}", result.losses);
+            let Output::Layer(out) = result.output else { panic!("expected a vector layer") };
+            assert_eq!(out.crs_block, Some(CrsBlock::unknown()), "{id}");
+            assert_eq!(out.features.len(), 2, "{id}");
+            for row in out.features.rows() {
+                let (z, m) = if row.geometry().unwrap().extent().min_x < 2.0 { (-5.0, 8.0) } else { (20.0, 3.0) };
+                let values = row.zm().unwrap();
+                assert_eq!(values.z().unwrap(), [z; 5], "{id}");
+                assert_eq!(values.m().unwrap(), [m; 5], "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn clip_counts_missing_dimension_at_mask_vertices() {
+        let make = |name: &str, low, high, z, m| {
+            let c = Coord::new;
+            let ring = vec![c(low, low), c(high, low), c(high, high), c(low, high), c(low, low)];
+            let geometry = Geometry::Polygon(vec![vec![ring]]);
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.record_vertical(rustgis_data::crs_block::CrsBlock::of_epsg(5703));
+            let zm = Zm::new(z, m).unwrap();
+            ds.push_next_shape(Some(rustgis_data::Shape::with_zm(geometry, zm).unwrap()), vec![]);
+            ds
+        };
+        let input = make("input", 0.0, 10.0, Some(vec![-10.0; 5]), None);
+        for has_z in [false, true] {
+            let mask = make("mask", 2.0, 4.0, has_z.then(|| vec![0.0; 5]), Some(vec![20.0, 18.0, 16.0, 14.0, 20.0]));
+            let sources = Map(HashMap::from([("input".into(), input.clone()), ("mask".into(), mask)]));
+            let result = crate::run("clip", &sources, &serde_json::json!({"input":"input", "clip":"mask"})).unwrap();
+            let losses = result.losses.iter().filter(|loss| loss.code == rustgis_data::loss::LossCode::DroppedZm).collect::<Vec<_>>();
+            if has_z {
+                assert!(losses.is_empty(), "{losses:?}");
+            } else {
+                assert!(matches!(losses.as_slice(), [loss] if loss.text.contains("5 point(s)")), "{losses:?}");
+            }
+            let Output::Layer(out) = result.output else { panic!("expected a vector layer") };
+            let zm = out.features.zm(0).unwrap();
+            assert!(zm.m().unwrap().iter().all(|v| (14.0..=20.0).contains(v)));
+            assert!(zm.z().unwrap().iter().all(|v| if has_z { *v == 0.0 } else { v.is_nan() }));
+        }
+    }
+
+    #[test]
+    fn overlay_zm_keeps_coincident_points_in_order() {
         let c = Coord::new;
         let g = Geometry::MultiPoint(vec![c(0.0, -1.0); 2]);
         let vertical = rustgis_data::crs_block::CrsBlock::of_epsg(5703).unwrap();
@@ -14728,7 +14878,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_zm_review_erase_ignores_disjoint_zone_bounds() {
+    fn erase_zm_ignores_disjoint_zone_bounds() {
         let c = Coord::new;
         let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
         let mut input = Dataset::new("input", GeometryType::Polygon, vec![]);

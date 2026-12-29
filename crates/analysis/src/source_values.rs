@@ -474,7 +474,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlay_zm_review_keeps_large_whole_source_without_an_index() {
+    fn overlay_zm_whole_source_skips_index() {
         let g = Geometry::Line(vec![(0..100_000).map(|i| Coord::new(f64::from(i), 0.0)).collect()]);
         let values = Zm::new(Some(vec![1.0; 100_000]), None).unwrap();
         let mut ds = Dataset::new("line", rustgis_data::GeometryType::Polyline, vec![]);

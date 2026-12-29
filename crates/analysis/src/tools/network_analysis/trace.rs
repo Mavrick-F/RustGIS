@@ -612,6 +612,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
         let mut parts = Vec::new();
         let mut taken = crate::heights::Taken::new(z, m);
         let mut supplied = false;
+        let mut empty_vertices = 0;
         let mut length = 0.;
         for span in reach {
             if pace.stop(4096) {
@@ -717,6 +718,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
                         supplied = true;
                     } else {
                         taken.take_none(TOOL)?;
+                        empty_vertices += 1;
                     }
                 }
             }
@@ -745,7 +747,12 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
                 _ => Value::Null,
             };
             let geometry = Geometry::Line(parts);
-            let shape = if supplied { taken.shape(geometry, TOOL)? } else { Shape::flat(geometry) };
+            let shape = if supplied {
+                said.missing += empty_vertices;
+                taken.shape(geometry, TOOL)?
+            } else {
+                Shape::flat(geometry)
+            };
             out.try_push_next_shape(Some(shape), vec![id, Value::Float(length / net.unit_m), Value::Int(rows.len() as i64)])
                 .map_err(|e| crate::heights::no_memory(TOOL, &e))?;
         }
