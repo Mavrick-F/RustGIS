@@ -81,6 +81,15 @@ impl Reads {
         };
         self.cancel_where(belongs);
     }
+    /// Feature Cache's Cancel: the fills under way or waiting.
+    pub(crate) fn cancel_fill(&mut self) {
+        self.cancel_where(|a| matches!(a.command, "cache.fill" | "cache.auto") && a.relay.is_none());
+    }
+    /// Auto Cache turned on, under way or waiting, that was asked before it was last turned off,
+    /// here or by an agent, a plugin or a script (`turned_off`: how often it has been by now).
+    fn cancel_stale_auto_cache(&mut self, turned_off: u64) {
+        self.cancel_where(|a| a.command == "cache.auto" && a.auto_cache_offs != turned_off);
+    }
     pub(crate) fn cancel_annotation_grid(&mut self, request: u64) {
         self.cancel_where(|a| {
             a.command == "raster.imageGrid"
@@ -182,6 +191,8 @@ struct Asked {
     origin: Option<String>,
     /// Given what the command answered when it runs, or why it didn't (cancelled, or left).
     then: Option<Completion>,
+    /// How often Auto Cache had been turned off when it was asked.
+    auto_cache_offs: u64,
     /// A direct relay archive call owns its real completion, rather than a Native callback.
     relay: Option<rustgis_assistant::relay::Relay>,
     /// The recording it was asked in, the only one its step goes to ([`RustGisApp::current_recording_gen`]).
@@ -387,6 +398,26 @@ pub(crate) fn run_service(app: &mut RustGisApp, p: Value, name: &str, origin: Op
     run_presented(app, "service.add", p, None, Some((name.to_string(), origin.map(str::to_string))), None)
 }
 
+/// Keeps the connection a database was just asked for from with its read (`answer` is what
+/// [`run`] said of it), for Recent to name it by as it lands.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn keep_origin(app: &mut RustGisApp, answer: &Value, origin: Option<&str>) {
+    // Held for the project being opened: it isn't among the reads yet.
+    if opening(app) {
+        return;
+    }
+    let asked = if answer.get("waiting").is_some() {
+        app.reads.waiting.back_mut()
+    } else if answer.get("started").is_some() {
+        app.reads.job.as_mut().map(|job| &mut job.asked)
+    } else {
+        None
+    };
+    if let Some(asked) = asked.filter(|asked| asked.command == "layer.addDatabase") {
+        asked.origin = origin.map(str::to_string);
+    }
+}
+
 /// Runs one step from the Tasks pane off the window thread when it prepares SQL work, updating
 /// the pane's current step and message once it lands if that task and request still own it (#4846).
 #[cfg(not(target_arch = "wasm32"))]
@@ -488,7 +519,9 @@ fn run_presented(
         // One that is no name or id is left for the command to refuse.
         || (command == "raster.measure" && p.get("layer").is_some_and(|layer| layer.is_string() || layer.is_number()))
         || (matches!(command, "edit.convertField" | "edit.addField" | "edit.fieldTimeZone" | "select.byAttributes")
-            && p.get("table").is_none_or(Value::is_null)))
+            && p.get("table").is_none_or(Value::is_null))
+        // A store given by its address or folder is summarised, whatever layer is active.
+        || (command == "zarr.reduce" && ["path", "url"].iter().all(|k| p.get(*k).is_none_or(Value::is_null))))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
     .flatten();
     let notice_mark = app.session.notice_mark();
@@ -586,6 +619,7 @@ fn run_presented(
         retried_overview: false,
         replaces: (command == "project.open").then(|| revision(app)),
         history: app.session.undo_height(),
+        auto_cache_offs: app.session.auto_cache_offs,
     };
     if command == "project.open" {
         // Text still being typed in the Format pane (a map text's, a layout element's) is saved
@@ -670,6 +704,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         retried_overview: false,
         replaces: None,
         history: app.session.undo_height(),
+        auto_cache_offs: app.session.auto_cache_offs,
     };
     app.reads.leave_cancelled();
     if busy(app) {
@@ -777,6 +812,9 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "analysis.simulate") => tl_raw!("Simulation"),
         (true, "labels.report") => tl_raw!("Label Report"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "cache.fill" | "cache.auto") => tl_raw!("Fill Cache"),
+        (true, "plugin.prepare") => tl_raw!("Prepare Plugin Environment"),
+        (true, "zarr.reduce") => tl_raw!("Summarise Zarr Over Time"),
         (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
@@ -890,9 +928,12 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if asked.replaces.is_some_and(|then| then != revision(app)) {
         return Err(Gone::Edited);
     }
-    // Imports make maps, opens replace them, field-package rows are project-wide, and sign-in owns no map.
-    if !matches!(asked.command, "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn")
-        && app.session.map().instance_id() != asked.map
+    // Imports make maps, opens replace them, field-package rows and Feature Cache's fills are
+    // project-wide, and sign-in and a plugin's environment own no map.
+    if !matches!(
+        asked.command,
+        "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn" | "cache.fill" | "cache.auto" | "plugin.prepare"
+    ) && app.session.map().instance_id() != asked.map
     {
         return Err(Gone::Map);
     }
@@ -1194,6 +1235,7 @@ pub(crate) fn follow_stack(app: &mut RustGisApp, before: u64) {
 fn land_reads(app: &mut RustGisApp) -> bool {
     // History an ended edit set aside comes back now, not at the next command: Undo must see it.
     app.session.reclaim_rooms();
+    app.reads.cancel_stale_auto_cache(app.session.auto_cache_offs);
     // Each one's caller hears why; the notices say it once a kind, with a count.
     let mut cancelled: Vec<(String, usize)> = Vec::new();
     for asked in std::mem::take(&mut app.reads.cancelled) {
@@ -1766,18 +1808,32 @@ mod tests {
         assert!(app.reads.job.is_none());
     }
 
-    /// Adding a PostGIS database in the app connects and probes its tables on the read thread, not
-    /// on the frame, and a DuckDB file's tables are converted there (#4605); MySQL, MariaDB and
-    /// SQL Server are added where the command runs.
+    /// Adding a database on a server in the app connects and probes its tables on the read thread,
+    /// not on the frame, and a DuckDB file's tables are converted there (#4605).
     #[test]
-    fn a_postgis_database_is_added_off_the_frame() {
+    fn a_database_is_added_off_the_frame() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
         // Nothing listens on port 1: the read fails, after the command has returned.
-        app.run("layer.addDatabase", json!({"database": "postgresql://u@127.0.0.1:1/gis"})).unwrap();
-        assert!(app.reads.job.is_some(), "read on a thread of its own");
+        for scheme in ["postgresql", "mysql", "mssql"] {
+            let database = format!("{scheme}://u:pw@127.0.0.1:1/gis_{scheme}");
+            app.run("layer.addDatabase", json!({"database": database})).unwrap();
+            assert!(app.reads.job.is_some(), "{scheme}: read on a thread of its own");
+            landed(&mut app, 60);
+            assert!(app.session.map().layers.is_empty());
+            let named = format!("gis_{scheme}: ");
+            assert!(app.session.notices.iter().any(|n| n.error && n.text.contains(&named)), "said: {:?}", app.session.notices.last());
+        }
+        // One asked for from a saved connection keeps its name for Recent, read at once or waiting.
+        for name in ["City", "County"] {
+            let p = json!({"database": "mysql://u:pw@127.0.0.1:1/gis"});
+            crate::connectiontree::run_named(&mut app, "layer.addDatabase", p, Some(name)).unwrap();
+        }
+        assert_eq!(app.reads.job.as_ref().and_then(|job| job.asked.origin.as_deref()), Some("City"));
+        assert_eq!(app.reads.waiting.iter().map(|asked| asked.origin.as_deref()).collect::<Vec<_>>(), [Some("County")]);
         landed(&mut app, 60);
-        assert!(app.session.map().layers.is_empty());
+        landed(&mut app, 60);
+        assert!(app.reads.job.is_none() && app.reads.waiting.is_empty());
         // A DuckDB file that isn't there: converted on the read thread, so it fails after the
         // command has returned, as the PostGIS read above does.
         let missing = std::env::temp_dir().join(format!("rustgis-missing-{}.duckdb", std::process::id()));
@@ -1787,8 +1843,6 @@ mod tests {
         assert!(app.session.map().layers.is_empty());
         let named = missing.display().to_string();
         assert!(app.session.notices.iter().any(|n| n.error && n.text.contains(&named)), "said: {:?}", app.session.notices.last());
-        assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
-        assert!(app.reads.job.is_none());
         // A read whose thread can't start isn't made on the frame instead: refused, to retry,
         // without connecting (nothing listens there, so connecting would say so).
         // The password in its address isn't remembered either.
@@ -3713,6 +3767,132 @@ mod tests {
         let steps = app.ws.recording.clone().unwrap();
         let step = steps.iter().find(|s| s.command == "layer.sizeBy").expect("recorded");
         assert_eq!(step.params["layer"], json!("towns"));
+    }
+
+    /// A Zarr summary is of the layer active as it was asked for, whichever is as it lands, and its
+    /// step names it; one of a store given by its folder names none (#2008).
+    #[test]
+    fn a_zarr_summary_keeps_the_layer_it_was_asked_for() {
+        let dir = std::env::temp_dir().join(format!("rustgis-summary-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in [
+            (".zgroup", r#"{"zarr_format": 2}"#),
+            ("time/.zattrs", r#"{"_ARRAY_DIMENSIONS": ["time"], "units": "days since 2001-01-01"}"#),
+            ("t/.zattrs", r#"{"_ARRAY_DIMENSIONS": ["time", "lat", "lon"]}"#),
+            ("lat/.zattrs", r#"{"_ARRAY_DIMENSIONS": ["lat"], "units": "degrees_north"}"#),
+            ("lon/.zattrs", r#"{"_ARRAY_DIMENSIONS": ["lon"], "units": "degrees_east"}"#),
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let array = |name: &str, shape: &[usize], values: &[f32]| {
+            let dims = json!(shape);
+            let meta = json!({"zarr_format": 2, "shape": dims, "chunks": dims, "dtype": "<f4", "compressor": null, "fill_value": null, "order": "C", "filters": null});
+            std::fs::write(dir.join(name).join(".zarray"), meta.to_string()).unwrap();
+            let chunk = vec!["0"; shape.len()].join(".");
+            std::fs::write(dir.join(name).join(chunk), values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        };
+        array("time", &[2], &[0.0, 31.0]);
+        array("lat", &[2], &[1.0, 0.0]);
+        array("lon", &[2], &[10.0, 11.0]);
+        array("t", &[2, 2, 2], &[1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0]);
+        let store = dir.display().to_string();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::sample::world_project()));
+        let layer =
+            app.run("layer.addZarr", json!({"path": store, "variable": "t", "name": "rain", "time": true})).unwrap()["layer"].clone();
+        app.session.active_layer = layer.as_u64().map(|id| id as u32);
+        app.reads_off_frame = true;
+        app.ws.recording = Some(Vec::new());
+        app.run("zarr.reduce", json!({"stat": "mean", "name": "mean rain"})).unwrap();
+        assert!(app.reads.job.is_some(), "on its thread");
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("mean rain").is_some(), "{:?}", app.session.notices.last().map(|n| &n.text));
+        app.run("zarr.reduce", json!({"path": store, "variable": "t", "stat": "max"})).unwrap();
+        landed(&mut app, 60);
+        let steps = app.ws.recording.clone().unwrap();
+        let named: Vec<_> = steps.iter().filter(|s| s.command == "zarr.reduce").map(|s| s.params.get("layer").cloned()).collect();
+        assert_eq!(named, [Some(json!("rain")), None]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fill Cache runs on the reads' thread, and Feature Cache's Cancel leaves it there (#2008).
+    #[test]
+    fn a_cache_fill_runs_off_the_frame_and_can_be_cancelled() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::sample::world_project()));
+        app.reads_off_frame = true;
+        let filled = |app: &RustGisApp| app.session.map().layers.iter().any(|l| !l.projected_cache().is_empty());
+        app.run("cache.fill", Value::Null).unwrap();
+        assert!(app.reads.job.is_some() && !filled(&app), "on its thread");
+        app.run("cache.cancel", Value::Null).unwrap();
+        landed(&mut app, 60);
+        assert!(!filled(&app), "cancelled");
+        app.run("cache.auto", json!({"on": true})).unwrap();
+        landed(&mut app, 60);
+        assert!(app.session.auto_cache && filled(&app));
+        // Turned off again before it landed, it stays off; the map in view may change meanwhile.
+        app.run("cache.cancel", Value::Null).unwrap();
+        app.run("cache.empty", Value::Null).unwrap();
+        app.run("cache.fill", Value::Null).unwrap();
+        app.run("cache.auto", json!({"on": true})).unwrap();
+        app.run("cache.auto", json!({"on": false})).unwrap();
+        app.run("map.new", json!({"name": "Another"})).unwrap();
+        landed(&mut app, 60);
+        assert!(!app.session.auto_cache, "the earlier turn-on landed");
+        assert!(app.session.project.maps[0].layers.iter().any(|l| !l.projected_cache().is_empty()), "the fill was left");
+        // Nor when an agent turned it off, which reaches the engine alone; one asked for since lands.
+        for (last, again) in [("cache.auto", false), ("cache.cancel", false), ("cache.auto", true)] {
+            app.run("cache.empty", Value::Null).unwrap();
+            app.run("cache.fill", Value::Null).unwrap();
+            app.run("cache.auto", json!({"on": true})).unwrap();
+            app.session.run(last, &json!({"on": false})).unwrap();
+            if again {
+                app.run("cache.auto", json!({"on": true})).unwrap();
+            }
+            landed(&mut app, 60);
+            assert_eq!(app.session.auto_cache, again, "{last}");
+        }
+        // Nor one under way, not waiting behind a fill.
+        app.session.run("cache.auto", &json!({"on": false})).unwrap();
+        app.run("cache.empty", Value::Null).unwrap();
+        app.run("cache.auto", json!({"on": true})).unwrap();
+        assert!(app.reads.job.is_some(), "on its thread");
+        app.session.run("cache.auto", &json!({"on": false})).unwrap();
+        landed(&mut app, 60);
+        assert!(!app.session.auto_cache, "the turn-on under way landed");
+        app.run("map.activate", json!({"name": app.session.project.maps[0].name.clone()})).unwrap();
+        // Turned off, by name or by the button's toggle, while another read runs: at once.
+        for off in [json!({"on": false}), Value::Null] {
+            app.session.auto_cache = true;
+            app.run("cache.empty", Value::Null).unwrap();
+            app.run("cache.fill", Value::Null).unwrap();
+            assert!(app.reads.job.is_some());
+            app.run("cache.auto", off).unwrap();
+            assert!(!app.session.auto_cache);
+            landed(&mut app, 60);
+        }
+    }
+
+    /// A file that doesn't open is said once in the window, read on its thread as the desktop
+    /// reads one given on the command line or by the system, or here (#2008); one that does says
+    /// nothing.
+    #[test]
+    fn a_file_that_does_not_open_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).display().to_string();
+        std::fs::write(file("sites.csv"), "name,lon,lat\nA,8.5,47.4\n").unwrap();
+        std::fs::write(file("bad.geojson"), "{").unwrap();
+        for off_frame in [true, false] {
+            for (name, said) in [("sites.csv", 0), ("missing.geojson", 1), ("bad.geojson", 1)] {
+                let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+                app.reads_off_frame = off_frame;
+                let mark = app.session.notice_mark();
+                let _ = app.run("layer.addData", json!({"path": file(name)}));
+                landed(&mut app, 60);
+                assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), said, "{name}, {off_frame}");
+            }
+        }
     }
 
     /// A database read in place: it applies a definition query exactly as it reads, and measures

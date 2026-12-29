@@ -623,6 +623,10 @@ struct DataLink {
     downloads: Vec<u64>,
     probes: Vec<std::sync::Weak<std::sync::Mutex<Option<Result<bool, String>>>>>,
     zoomed: bool,
+    /// The map (by instance) and its view when an archive of the link was added to be framed once
+    /// its header is read: a view changed since is the link's. One the user has moved meanwhile
+    /// counts too, so that the link's later files don't take the map away from where they went.
+    framing: Option<(u64, rustgis_engine::map::Camera)>,
 }
 
 /// What a bug RustGIS caught while doing `what` says, in the interface's language, with its
@@ -1193,11 +1197,6 @@ fn print_dir() -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn print_dir() -> Result<std::path::PathBuf, String> {
-    Err(tl!("printing needs the desktop app").into())
-}
-
 #[cfg(test)]
 thread_local! {
     /// The files [`open_with_system`] was asked to open on this thread: a test opens no program.
@@ -1221,11 +1220,6 @@ pub(crate) fn open_with_system(path: &std::path::Path) -> Result<(), String> {
         "xdg-open"
     };
     std::process::Command::new(program).arg(path).spawn().map(|_| ()).map_err(|e| format!("could not open {}: {e}", path.display()))
-}
-
-#[cfg(all(target_arch = "wasm32", not(test)))]
-fn open_with_system(_: &std::path::Path) -> Result<(), String> {
-    Err(tl!("printing needs the desktop app").into())
 }
 
 /// A map or feature service Add From Service connects to: its capabilities arrive in the
@@ -5722,8 +5716,8 @@ impl RustGisApp {
             if id == "layer.addPhotos" {
                 return readjob::run(self, "layer.addPhotos", params);
             }
-            // A PostGIS database is connected to and its tables probed off the frame, and a DuckDB
-            // file's tables converted there (#4605).
+            // A database on a server is connected to and its tables probed off the frame, and a
+            // DuckDB file's tables converted there (#4605).
             if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
                 return readjob::run(self, "layer.addDatabase", params);
             }
@@ -5814,6 +5808,22 @@ impl RustGisApp {
             }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
+            }
+            // Preparing every layer's geometry goes over all of it, a plugin's Python and packages
+            // are downloaded, and a Zarr summary reads a slice a date: on that thread too, with
+            // Cancel (#2008).
+            // Turning Auto Cache off fills nothing, so it doesn't wait behind the reads there are.
+            let turns_off =
+                id == "cache.auto" && !params.get("on").and_then(rustgis_engine::cmd::bool_value).unwrap_or(!self.session.auto_cache);
+            if !turns_off
+                && let Some(command) =
+                    ["cache.fill", "cache.auto", "plugin.prepare", "zarr.reduce"].into_iter().find(|command| *command == id)
+            {
+                return readjob::run(self, command, params);
+            }
+            // The ribbon's Cancel stops the fill it was pressed for as well as the automatic ones.
+            if id == "cache.cancel" {
+                self.reads.cancel_fill();
             }
             // A line of sight over a raster read in place reads its file along the line (#4597).
             if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
@@ -6454,7 +6464,7 @@ impl RustGisApp {
         // A data cube's trend or summary reads the active layer only when nothing else names its
         // data: a catalogue's entry (`cube`, which refuses a `layer` beside it when it runs again),
         // layers, a STAC collection or a Zarr store (#4510).
-        if matches!(id, "cube.trend" | "cube.reduce")
+        if matches!(id, "cube.trend" | "cube.reduce" | "zarr.reduce")
             && ["cube", "layers", "collection", "path", "url"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
         {
             return None;
@@ -8521,37 +8531,15 @@ impl RustGisApp {
                     self.session.notify(tl!("Copied the layout to the clipboard"), false);
                 }
             }
-            // Drawn on the window's thread, as no export writes this PDF: `share.exportMap` gives an
-            // image, and this one keeps the map as vectors.
             "ui.printMap" => {
-                // Before an earlier print's folder, which may still be written, is removed.
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.services.download.is_none()
-                    && let Err(e) = exportjob::idle(self)
-                {
-                    self.session.notify(e.clone(), true);
-                    return Err(e);
-                }
-                let session = &mut self.session;
-                let pdf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rustgis_engine::cmd::share::map_pdf(session, 300.0)))
-                    .unwrap_or_else(|payload| Err(crate::bug("printing", payload.as_ref())))
-                    .inspect_err(|e| self.session.notify(e.clone(), true))?;
-                let name = format!("{}.pdf", self.session.map().name);
+                let name = self.session.map().name.clone();
                 if self.services.download.is_some() {
-                    self.download(&name, pdf);
-                } else {
-                    let safe: String = self
-                        .session
-                        .map()
-                        .name
-                        .chars()
-                        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' })
-                        .collect();
-                    let path = print_dir()?.join(format!("{safe}.pdf"));
-                    rustgis_engine::data::io::write_atomic(&path, &pdf).map_err(|e| e.to_string())?;
-                    open_with_system(&path)?;
-                    self.session.notify(i18n::fmt("Opened {name} for printing", &[("name", &path.display().to_string())]), false);
+                    return self.run_offering("share.exportMap", &format!("{name}.pdf"), json!({"dpi": 300}), None);
                 }
+                #[cfg(target_arch = "wasm32")]
+                return Err(tl!("printing needs the desktop app").into());
+                #[cfg(not(target_arch = "wasm32"))]
+                return exportjob::print_map(self, &name);
             }
             "ui.pane.tasks" => toggle_right(&mut self.ui, RightPane::Tasks),
             // Show Me for a task step (`{"command", "params"?}`): where its command is.
@@ -9169,7 +9157,7 @@ impl RustGisApp {
                 let name = format!("{}.png", self.session.map().name);
                 let owner = dialogs::MapOwner::of(&self.session);
                 // A .tif is the view placed on the ground (a GeoTIFF), without the scale bar.
-                return self.ask_save(&name, &["png", "tif", "tiff"], tl!("PNG image or GeoTIFF"), move |app, picked| {
+                return self.ask_save(&name, &["png", "tif", "tiff", "pdf"], tl!("PNG image, GeoTIFF or PDF"), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
                             stale_pick(app, tl!("the project or map"));
@@ -9600,6 +9588,35 @@ impl RustGisApp {
         self.ui.starting_link = None;
     }
 
+    /// Whether a file of the `link`-th web link has moved the map already, so another leaves it.
+    fn link_has_zoomed(&self, link: Option<usize>) -> bool {
+        let map = self.session.map();
+        link.and_then(|i| self.ui.data_links.get(i))
+            .is_some_and(|l| l.zoomed || l.framing.is_some_and(|(on, camera)| on == map.instance_id() && camera != map.camera))
+    }
+
+    /// The map in view (by instance) and its view.
+    fn view_now(&self) -> (u64, rustgis_engine::map::Camera) {
+        let map = self.session.map();
+        (map.instance_id(), map.camera)
+    }
+
+    /// Notes that a file of the `link`-th web link was added to be read in place with `zoom`, the
+    /// add answering `added` and the view being `before`: it moved the map, or may once its header
+    /// is read. A file may go on another map than the one in view, whose view is no sign of it.
+    fn link_file_in_place(&mut self, link: Option<usize>, zoom: bool, before: (u64, rustgis_engine::map::Camera), added: &Value) {
+        let now = self.view_now();
+        if zoom && let Some(link) = link.and_then(|i| self.ui.data_links.get_mut(i)) {
+            // An archive answers whether it zoomed; a raster was framed as it was added.
+            let zoomed = added.get("zoomed").and_then(Value::as_bool);
+            if zoomed.unwrap_or(now.0 != before.0) || (now.0 == before.0 && now.1 != before.1) {
+                link.zoomed = true;
+            } else {
+                link.framing = Some(now);
+            }
+        }
+    }
+
     fn start_url_download(&mut self) -> u64 {
         let id = self.session.download_started();
         if let Some(link) = self.ui.starting_link.and_then(|i| self.ui.data_links.get_mut(i)) {
@@ -9702,12 +9719,20 @@ impl RustGisApp {
             let window = p.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
             if !window && url.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|u| u.ends_with(".pmtiles")) {
                 let before = self.session.sources.changes();
+                let link = self.ui.starting_link;
+                let zoom = p.get("zoom").and_then(rustgis_engine::cmd::bool_value) == Some(true) && !self.link_has_zoomed(link);
+                let mut q = p.clone();
+                if link.is_some() {
+                    q["zoom"] = json!(zoom);
+                }
+                let view = self.view_now();
                 let result = if let Some(id) = claim {
-                    self.run_with_prepared("layer.addUrl", p.clone(), AppDispatch::InPlace(id))
+                    self.run_with_prepared("layer.addUrl", q, AppDispatch::InPlace(id))
                 } else {
-                    self.run("layer.addUrl", p.clone())
+                    self.run("layer.addUrl", q)
                 };
-                if result.is_ok() {
+                if let Ok(added) = &result {
+                    self.link_file_in_place(link, zoom, view, added);
                     connectiontree::name_recent(self, before, origin.as_deref());
                 } else if let Err(error) = &result {
                     self.session.request_failed(p, error);
@@ -10010,6 +10035,12 @@ impl RustGisApp {
                         p["cog"] = json!(true);
                     }
                     let before = self.session.sources.changes();
+                    let link = self.ui.data_links.iter().position(|link| link.probes.iter().any(|p| p.as_ptr() == Arc::as_ptr(&probe)));
+                    let zoom = p.get("zoom").and_then(rustgis_engine::cmd::bool_value) == Some(true) && !self.link_has_zoomed(link);
+                    if link.is_some() {
+                        p["zoom"] = json!(zoom);
+                    }
+                    let view = self.view_now();
                     let pending = p.clone();
                     let added = if let Some(id) = claim {
                         self.run_with_prepared("layer.addUrl", p, AppDispatch::InPlace(id))
@@ -10017,7 +10048,8 @@ impl RustGisApp {
                         self.run("layer.addUrl", p)
                     };
                     match added {
-                        Ok(_) => {
+                        Ok(added) => {
+                            self.link_file_in_place(link, zoom, view, &added);
                             connectiontree::name_recent(self, before, origin.as_deref());
                             self.map.invalidate();
                             self.landed_in_dialog(&pending, Ok(()));
@@ -10766,7 +10798,7 @@ impl RustGisApp {
         p["url"] = json!(url);
         let zoom = p.get("zoom").and_then(rustgis_engine::cmd::bool_value) == Some(true);
         let link = self.ui.data_links.iter().position(|link| link.downloads.contains(&id));
-        if zoom && link.is_some_and(|i| self.ui.data_links[i].zoomed) {
+        if zoom && self.link_has_zoomed(link) {
             p["zoom"] = json!(false);
         }
         let before = self.session.sources.changes();
@@ -10774,9 +10806,8 @@ impl RustGisApp {
         match self.run_with_prepared("layer.addDownload", p, AppDispatch::Download(id)) {
             Ok(r) => {
                 connectiontree::name_recent(self, before, origin.as_deref());
-                if let Some(i) = link
-                    && r.get("zoomed").and_then(Value::as_bool) == Some(true)
-                    && let Some(link) = self.ui.data_links.get_mut(i)
+                if r.get("zoomed").and_then(Value::as_bool) == Some(true)
+                    && let Some(link) = link.and_then(|i| self.ui.data_links.get_mut(i))
                 {
                     link.zoomed = true;
                 }
@@ -11289,6 +11320,7 @@ impl RustGisApp {
         self.poll_service();
         serviceui::poll(self, ctx);
         serviceui::poll_pages(self, ctx);
+        arcgisui::poll_revocation(self, ctx);
         // Sources the AI Assistant or a background add brought in (not through `run`) are kept
         // too: a generation compared each frame. So is a default raster style it set.
         sourcespane::save(self);

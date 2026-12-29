@@ -113,6 +113,7 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
     if matches!(
         spec.id,
         "layout.export"
+            | "report.export"
             | "presentation.export"
             | "share.exportMap"
             | "animation.export"
@@ -124,11 +125,7 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
         && let Ok(inputs) = select(s, params)
     {
         // Reuse the export owner's actual frame/page selection, never every project map.
-        for id in inputs.maps {
-            if let Some(map) = s.project.maps.iter().find(|m| m.instance_id() == id) {
-                effects = effects.union(crate::cmd::tiles::render_reach(map));
-            }
-        }
+        effects = effects.union(inputs.reach);
     }
     // Identify reads an in-place raster's pixel at full resolution. In `selectable` mode it does
     // so only when the click finds no feature, which the policy can't know before the hit test,
@@ -363,6 +360,9 @@ mod identify_tests {
         assert!(!reach(&s, &copy).contains(Effect::Files), "a scan never fitted is copied from its pixels");
         s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef = Some(json!({}));
         assert!(reach(&s, &copy).contains(Effect::Files), "a fitted one is copied from its file");
+        let mut saved = copy.clone();
+        saved["path"] = json!("out.tif");
+        assert!(reach(&s, &saved).contains(Effect::Files), "a named copy that writes its file reads and writes files");
         let mut p = copy.clone();
         p["transform"] = serde_json::Value::Null;
         assert!(!reach(&s, &p).contains(Effect::Files), "a null transform is not given: the call is refused");

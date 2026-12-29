@@ -69,7 +69,7 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Load All Features", false, prepare_load_all)
             .params(r#"{"layer"?: name|id}"#),
         C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole, or with \"bbox\" in degrees only its rows that hold the box, by range; the first variable, level and time are read)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the member read whole, its .aux.xml applied; with \"bbox\", a window of one stored uncompressed, its tiles read by range); of a zip whose server answers byte ranges, only the members the layer comes from are fetched, and in other cases (among them a server without ranges) the archive is downloaded whole", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address with a GPS position is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole; with bbox on a GeoParquet, read as fields of the features in the box), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place, and a zip whole instead of only the members its layer comes from (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system (for a GeoParquet given \"crs\", in that one, whatever the file declares): an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (or of a GeoTIFF stored uncompressed in a zip, named by \"layer\") (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)", "undef"?: "bool (as layer.addData; with false, the GeoTIFF the project keeps of a .ctl's grid with UNDEF cells has no no-data value)", "ctl"?: "a GrADS descriptor's text (as layer.addData) for a data file's address (.bin…), downloaded whole and read with it; refused for a .ctl address or another format's, and with the same parameters as there (\"as\", \"bbox\", \"bytes\", \"cog\", \"cube\", \"dates\", \"service\", \"allPages\", \"coverage\", \"layers\", \"stream\")"}"#,
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole, or with \"bbox\" in degrees only its rows that hold the box, by range; the first variable, level and time are read)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the member read whole, its .aux.xml applied; with \"bbox\", a window of one stored uncompressed, its tiles read by range); of a zip whose server answers byte ranges, only the members the layer comes from are fetched, and in other cases (among them a server without ranges) the archive is downloaded whole", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive is framed on its bounds unless it covers the whole world or zoom is false)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address with a GPS position is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole; with bbox on a GeoParquet, read as fields of the features in the box), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place, and a zip whole instead of only the members its layer comes from (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system (for a GeoParquet given \"crs\", in that one, whatever the file declares): an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (or of a GeoTIFF stored uncompressed in a zip, named by \"layer\") (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)", "undef"?: "bool (as layer.addData; with false, the GeoTIFF the project keeps of a .ctl's grid with UNDEF cells has no no-data value)", "ctl"?: "a GrADS descriptor's text (as layer.addData) for a data file's address (.bin…), downloaded whole and read with it; refused for a .ctl address or another format's, and with the same parameters as there (\"as\", \"bbox\", \"bytes\", \"cog\", \"cube\", \"dates\", \"service\", \"allPages\", \"coverage\", \"layers\", \"stream\")"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
             .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: "as layer.addUrl", "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData; kept for a vector area the app has read), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "bbox"?: "[min x, min y, max x, max y] (internal: requires a vector area the app has already read; use layer.addUrl to start the read)", "where"?: sql (internal: the filter applied to that finished vector area), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330), "scaled"?: bool (as layer.addData), "undef"?: "bool (as layer.addUrl)", "ctl"?: "text (as layer.addUrl)", "cellSize"?, "start"?, "end"?, "unit"?, "interval"?, "format"? (internal, with ctl: forwarded from ui.addUrl so the GrADS notice names them)}"#),
@@ -5200,14 +5200,14 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
 /// GeoJSON read whole, delimited text, a spreadsheet or a city model (CityJSON or CityGML) or DXF
 /// drawing read into its layers, a Shapefile read whole, a large Shapefile or GeoJSON file opened
 /// in place ([`in_place_ahead`]), a standalone dBASE table, or a GeoPackage's raster and feature
-/// tables ([`gpkg_tables_ahead`]), or a DuckDB file's tables converted. `None` for any other file,
+/// tables ([`gpkg_tables_ahead`]), or a DuckDB file's tables converted and read. `None` for any other file,
 /// which [`add_data`] reads as it adds it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
     file_ahead(p, preview).map(|work| work.looked_through(look_for_missing_codes))
 }
 
-/// Looks for missing-value codes in the layers and tables a read ahead of Add Data gave
+/// Looks for missing-value codes in the layers and tables a read ahead of Add Data or a database gave
 /// ([`super::missing_codes::look_through`]), so that saying them as they land reads no column on
 /// the window thread. A read of anything else holds no rows.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5244,6 +5244,17 @@ fn look_for_missing_codes(read: &(dyn std::any::Any + Send)) {
         look_through(read.features.iter().filter_map(|(_, read)| read.as_ref().ok()?.1.as_ref()?.as_ref().ok()));
     } else if let Some(read) = read.downcast_ref::<PreparedSql>() {
         look_through(read.materialized_parts.iter().filter_map(|(_, read)| read.as_ref()?.as_ref().ok()));
+    } else if let Some(Ok(read)) = read.downcast_ref::<PreparedFile>() {
+        let parts = read.converted.iter().filter_map(|(_, table)| table.as_ref().ok()).flat_map(|(_, parts)| parts);
+        look_through(parts.filter_map(|(_, read)| read.as_ref()?.as_ref().ok()));
+    } else if let Some(Ok(read)) = read.downcast_ref::<PreparedDatabase>() {
+        match read {
+            Prepared::Layers { probed, .. } => {
+                let tables = probed.iter().filter_map(|t| t.families.as_ref().ok()).flatten();
+                look_through(tables.filter_map(|(_, opened)| opened.as_ref().ok()?.rows.as_ref()?.as_ref().ok()));
+            }
+            Prepared::Table(read, _) => look_through([&**read]),
+        }
     }
 }
 
@@ -5387,7 +5398,10 @@ fn file_ahead(p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
         let db = rustgis_data::source::duckdb::Database::File(path.into());
         let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
         let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-        return Some(ahead(NAME, key, move || -> PreparedFile { convert_file_tables(&db, wanted.as_deref(), crs.as_deref()) }));
+        let stream = p.get("stream").cloned();
+        return Some(ahead(NAME, key, move || -> PreparedFile {
+            convert_file_tables(&db, wanted.as_deref(), crs.as_deref(), stream.as_ref())
+        }));
     }
     // A ZIP, a city model, a GML or a GPX file: its layers, read whole. A KML or KMZ (with its
     // ground overlays) and a LandXML file are read as they are added,
@@ -7834,30 +7848,60 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
             ps(p, "crs").map(super::count_typed_crs).transpose()?;
         }
         // Probed on a thread of its own by the desktop app ([`add_database_ahead`]).
-        // A read placed for this add is a PostGIS probe or a DuckDB file's conversion, by its kind.
+        // A read placed for this add is a server's probe or a DuckDB file's conversion, by its kind.
         if matches!(db, rustgis_data::source::duckdb::Database::File(_)) {
             if let Some(converted) = super::reads::take::<PreparedFile>(s, &database_key(p)) {
                 return land_file_tables(s, p, &db, converted?);
             }
         } else if let Some(prepared) = super::reads::take::<PreparedDatabase>(s, &database_key(p)) {
-            let (live, listed, probed, _reservations) = prepared?;
-            return land_live(s, p, &db, &live, probed, listed);
+            let added = land_prepared(s, p, &db, prepared?)?;
+            // Only once added: a cancelled or failed add allows no later sign-in as the Windows user.
+            if let rustgis_data::source::duckdb::Database::Sqlserver(address) = &db {
+                rustgis_data::source::sqlserver::allow_integrated(address);
+            }
+            return Ok(added);
         }
         add_tables(s, p, &db)
     }
 }
 
-/// A PostGIS database's tables listed and probed ahead: the connection, the tables kept and
-/// each probed, or the add's error.
+/// What a database on a server gives an add, read ahead or where the command runs, or the add's
+/// error.
 #[cfg(not(target_arch = "wasm32"))]
-type PreparedDatabase = Result<(LiveDb, Listed, Vec<Probed>, Vec<crate::LivePostgisReservation>), String>;
+type PreparedDatabase = Result<Prepared, String>;
+
+#[cfg(not(target_arch = "wasm32"))]
+enum Prepared {
+    /// The connection, the tables kept and each probed, with PostGIS's reservations of them.
+    Layers {
+        live: LiveDb,
+        listed: Listed,
+        probed: Vec<Probed>,
+        crs: CrsNotes,
+        _reservations: Vec<crate::LivePostgisReservation>,
+        _held: HeldRows,
+    },
+    /// A registered table of an enterprise geodatabase, read whole ([`Prepared::table`]).
+    Table(Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>, HeldRows),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Prepared {
+    /// A registered table's rows, counted as held until they land.
+    fn table(read: (rustgis_data::Dataset, rustgis_data::ReadReport)) -> Prepared {
+        let mut held = HeldRows::default();
+        held.add(&read);
+        Prepared::Table(Box::new(read), held)
+    }
+}
 
 /// A DuckDB file's tables converted ahead (#4605), or the add's error.
 #[cfg(not(target_arch = "wasm32"))]
 type PreparedFile = Result<ConvertedFile, String>;
 
 /// A DuckDB file's tables, each converted into GeoParquet in the cache (or why it wasn't), with
-/// how many there were before [`rustgis_data::source::duckdb::MAX_TABLES`] and the names past it.
+/// how many there were before [`rustgis_data::source::duckdb::MAX_TABLES`] and the names past it. The
+/// rows of those that are loaded rather than read in place are held until they land.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ConvertedFile {
     /// The file (and its write-ahead log) as it was before converting: a file changed by the time
@@ -7867,7 +7911,54 @@ pub(crate) struct ConvertedFile {
     pub(crate) skipped: Vec<String>,
     /// Tables and views without a geometry column, when the whole file is added.
     pub(crate) non_spatial: usize,
-    pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<rustgis_data::source::duckdb::Output>)>,
+    pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<ConvertedTable>)>,
+    pub(crate) crs: CrsNotes,
+    pub(crate) held: HeldRows,
+}
+
+/// A table's conversion, with the rows read of each part that is loaded rather than read in place.
+#[cfg(not(target_arch = "wasm32"))]
+type ConvertedTable = (rustgis_data::source::duckdb::Output, Vec<PreparedSqlPart>);
+
+/// The rows read of a database's tables that haven't landed yet, counted in what the process holds
+/// ([`rustgis_data::memory::held`]). The next table's whole-read budget
+/// ([`rustgis_data::source::read_budget`]) plans for what they leave, as other work's limits do
+/// meanwhile, so one that doesn't fit is refused with its ways out; a table always gets the least a
+/// whole read does.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct HeldRows(rustgis_data::memory::Holding);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HeldRows {
+    /// Counts the rows `read` holds, those split off by geometry type included.
+    fn add(&mut self, (ds, report): &(rustgis_data::Dataset, rustgis_data::ReadReport)) {
+        let bytes = std::iter::once(ds).chain(&report.split).fold(0u64, |n, ds| n.saturating_add(ds.features.held_bytes() as u64));
+        self.0.set(self.0.bytes().saturating_add(bytes));
+    }
+}
+
+/// The coordinate systems a read on another thread asked for and went through, for the session to
+/// say those that needed a datum grid RustGIS doesn't have.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct CrsNotes {
+    pub(crate) used: Vec<(String, String)>,
+    pub(crate) converted: Vec<(String, String)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CrsNotes {
+    /// Those this thread noted since it last looked.
+    fn take() -> CrsNotes {
+        use rustgis_data::raster::crs::{take_approximated, take_used};
+        CrsNotes { used: take_used(), converted: take_approximated() }
+    }
+
+    fn land(self, s: &mut Session) {
+        s.crs_used_elsewhere.extend(self.used);
+        s.crs_converted_elsewhere.extend(self.converted);
+    }
 }
 
 /// A DuckDB file's size and time of change, and its `.wal`'s, if it has one.
@@ -7899,27 +7990,24 @@ fn database_key(p: &Value) -> String {
     format!("database:{}:{keyed:016x}", json!([shown, ps(p, "layer"), ps(p, "crs")]))
 }
 
-/// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is
+/// Whether the app runs `layer.addDatabase` with `p` on its read queue: a database on a server is
 /// connected to and its tables probed there, and a DuckDB file's tables converted there
-/// ([`add_database_ahead`], #4605); MySQL, MariaDB and SQL Server where it runs. Only the address
-/// is read: nothing is remembered before the command is let run.
+/// ([`add_database_ahead`], #4605). Only that an address is given is looked at: nothing is
+/// remembered before the command is let run.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn reads_database_ahead(p: &Value) -> bool {
-    let Some(d) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) else { return false };
-    matches!(
-        rustgis_data::source::duckdb::Database::parse_secret(d).0,
-        rustgis_data::source::duckdb::Database::Postgres(_) | rustgis_data::source::duckdb::Database::File(_)
-    )
+    ps(p, "database").is_some_and(|d| !d.trim().is_empty())
 }
 
-/// What `layer.addDatabase` reads of a PostGIS database, made by the desktop app on a thread of
-/// its own: connecting, listing its tables and probing each (its geometry types, SRID, extent,
-/// count and columns), several tables at once; a database of many tables over a slow link held
-/// the window for as long (#4302). The layers are added where the command runs. Other
-/// databases, and a script or the command line, read where the command runs. Cancel is looked
-/// at after connecting, after listing and between tables; connecting (its timeout, 10 seconds
-/// unless the connection says) and listing (one statement, within the statement timeout) are
-/// single steps without a check. It connects with the password this add was given (kept with
+/// What `layer.addDatabase` reads of a PostGIS, MySQL, MariaDB or SQL Server database, made by the
+/// desktop app on a thread of its own: connecting, listing its tables and probing each (its
+/// geometry types, SRID, extent, count and columns), several PostGIS tables at once; a database of
+/// many tables over a slow link held the window for as long (#4302, #4605). The rows of a table small
+/// enough to load are read there too ([`read_rows`]). The layers are added where the command runs.
+/// A script or the command line reads where the command runs. Cancel is looked at after connecting, after listing and between tables; connecting and listing are steps without a
+/// check, each held to the server's timeouts: 10 seconds to connect to PostGIS unless the connection
+/// says; signing in to MySQL and each statement (an enterprise geodatabase's listing makes several)
+/// up to about the statement timeout. It connects with the password this add was given (kept with
 /// the read, as another add of the database may be queued behind it), which the command then
 /// remembers for the session as it lands.
 #[cfg(not(target_arch = "wasm32"))]
@@ -7932,14 +8020,14 @@ fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) 
         let db = Database::File(std::path::absolute(&f).unwrap_or(f));
         let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
         let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+        let stream = p.get("stream").cloned();
         let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedFile {
-            convert_file_tables(&db, wanted.as_deref(), crs.as_deref())
+            convert_file_tables(&db, wanted.as_deref(), crs.as_deref(), stream.as_ref())
         });
-        return Ok(Some(work).into());
+        return Ok(Some(work.looked_through(look_for_missing_codes)).into());
     }
     ps(p, "crs").map(super::count_typed_crs).transpose()?;
-    let Some((db @ Database::Postgres(_), inline)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse_secret)
-    else {
+    let Some((db, inline)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse_secret) else {
         return Ok(super::reads::Preparation::default());
     };
     // As `database_param` takes them: the `password` given over one in the address.
@@ -7947,35 +8035,15 @@ fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) 
     let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     let live_postgis = s.live_postgis.clone();
+    let stream = p.get("stream").cloned();
     let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedDatabase {
         let label = db.short();
-        let original = db.label();
-        let err = |e: rustgis_data::DataError| e.with_context(&label);
-        let Database::Postgres(dsn) = &db else { return Err(format!("{label}: not a database read live")) };
-        let live = LiveDb::Postgis(rustgis_data::source::postgis::connect_given(dsn, password.as_deref()).map_err(err)?);
-        rustgis_data::progress::check().map_err(err)?;
-        let tables = list_live(&live, wanted.as_deref()).map_err(err)?;
-        rustgis_data::progress::check().map_err(err)?;
-        let mut listed = Listed::new(tables, 0, Vec::new(), &label)?;
-        // Reserve every PostGIS table fail-closed (`server_id: None`) before `probe_live` opens
-        // its source so a concurrent `pg.exportLayer(replace: true)` cannot slip between probe and
-        // `land_live` (#4975).
-        let reservations: Vec<_> = listed
-            .tables
-            .iter()
-            .map(|t| {
-                crate::LivePostgisReservation::new(
-                    live_postgis.clone(),
-                    t.label(),
-                    rustgis_map::source::PostgisOrigin { database: original.clone(), table: t.label(), family: None, crs: crs.clone() },
-                    None,
-                )
-            })
-            .collect();
-        let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs.as_deref()).map_err(err)?;
-        Ok((live, listed, probed, reservations))
+        let live = LiveDb::connect_given(&db, password.as_deref())
+            .ok_or_else(|| format!("{label}: not a database read live"))?
+            .map_err(|e| e.with_context(&label))?;
+        prepare_live(&db, live, wanted.as_deref(), crs.as_deref(), stream.as_ref(), &live_postgis)
     });
-    Ok(Some(work).into())
+    Ok(Some(work.looked_through(look_for_missing_codes)).into())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -7991,7 +8059,7 @@ fn add_tables(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Dat
         return add_live(s, p, db, live);
     }
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-    let converted = convert_file_tables(db, ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()), crs)?;
+    let converted = convert_file_tables(db, ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()), crs, p.get("stream"))?;
     land_file_tables(s, p, db, converted)
 }
 
@@ -8013,14 +8081,17 @@ fn database_names(db: &rustgis_data::source::duckdb::Database) -> (String, Strin
 /// failure is the add's error; one of several is kept for [`land_file_tables`] to say. The tables
 /// are converted one after another, as before: each is a run of the `duckdb` program, which takes
 /// the memory and threads a table needs, so several at once would compete for them.
+/// The rows of those that are loaded rather than read in place (`stream`, or by their count) are
+/// read after them all, Cancel looked at between tables too.
 #[cfg(not(target_arch = "wasm32"))]
 fn convert_file_tables(
     db: &rustgis_data::source::duckdb::Database,
     wanted: Option<&str>,
     crs: Option<&str>,
+    stream: Option<&Value>,
 ) -> Result<ConvertedFile, String> {
     use rustgis_data::source::duckdb;
-    let (path, _) = database_names(db);
+    let (path, original) = database_names(db);
     let path = path.as_str();
     let err = |e: rustgis_data::DataError| e.with_context(path);
     let stamp = duckdb_stamp(db);
@@ -8046,7 +8117,21 @@ fn convert_file_tables(
         }
         converted.push((t, out));
     }
-    Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted })
+    // Read once all are converted, so no table's rows are held while the program works on another.
+    let database = duckdb::Database::File(std::path::PathBuf::from(original));
+    let mut read = Vec::with_capacity(converted.len());
+    let mut held = HeldRows::default();
+    for (t, out) in converted {
+        let out = match out {
+            Ok(mut out) => {
+                let parts = materialize_sql_parts(&mut out, &t.label(), Some(&database), stream, &mut held)?;
+                Ok((out, parts))
+            }
+            Err(e) => Err(e),
+        };
+        read.push((t, out));
+    }
+    Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted: read, crs: CrsNotes::take(), held })
 }
 
 /// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
@@ -8057,14 +8142,15 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let (path, original) = database_names(db);
     let path = path.as_str();
-    let ConvertedFile { stamp, total, skipped, non_spatial, converted } = c;
+    let ConvertedFile { stamp, total, skipped, non_spatial, converted, crs: noted, held: _held } = c;
     if stamp.is_some() && stamp != duckdb_stamp(db) {
         return Err(format!("{path} changed while its tables were converted: add it again"));
     }
+    noted.land(s);
     let mut parts = Vec::new();
     let mut empty = 0usize;
     for (t, out) in converted {
-        let out = match out {
+        let (out, read) = match out {
             Ok(o) => o,
             // Empty tables (common in a PostGIS database: its TIGER geocoder's) are left out quietly.
             Err(rustgis_data::DataError::Format(m)) if m == duckdb::NO_ROWS => {
@@ -8084,7 +8170,9 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
             crs: crs.map(str::to_string),
             family,
         };
-        parts.extend(duckdb_parts(s, &t.label(), out, origin));
+        let mut layers = duckdb_parts(s, &t.label(), out, origin);
+        place_read_parts(&mut layers, read);
+        parts.extend(layers);
     }
     if parts.is_empty() && empty > 0 {
         return Err(format!("{path}: the tables with a geometry column are empty"));
@@ -8164,6 +8252,17 @@ impl LiveDb {
             Database::Postgres(dsn) => Some(postgis::connect(dsn, true).map(LiveDb::Postgis)),
             Database::Mysql(address) => Some(mysql::connect(address, true).map(LiveDb::Mysql)),
             Database::Sqlserver(address) => Some(sqlserver::connect(address, true).map(LiveDb::Sqlserver)),
+            Database::File(_) => None,
+        }
+    }
+
+    /// [`LiveDb::connect`], with the `password` typed for this add when one was.
+    fn connect_given(db: &rustgis_data::source::duckdb::Database, password: Option<&str>) -> Option<rustgis_data::Result<LiveDb>> {
+        use rustgis_data::source::{duckdb::Database, mysql, postgis, sqlserver};
+        match db {
+            Database::Postgres(dsn) => Some(postgis::connect_given(dsn, password).map(LiveDb::Postgis)),
+            Database::Mysql(address) => Some(mysql::connect_given(address, password).map(LiveDb::Mysql)),
+            Database::Sqlserver(address) => Some(sqlserver::connect_given(address, password).map(LiveDb::Sqlserver)),
             Database::File(_) => None,
         }
     }
@@ -8408,25 +8507,6 @@ fn table_rows() -> usize {
     rustgis_data::memory::planned(TABLE_ROWS_FLOOR, rustgis_data::source::sqlserver::MAX_EDITABLE, TABLE_ROW_BYTES)
 }
 
-/// Adds a registered non-spatial table of an enterprise geodatabase as a standalone table,
-/// loaded whole (through its versioned view when it has one), up to [`table_rows`]: one copy of
-/// its rows, as any loaded table holds. It runs on the calling thread as the rest of
-/// `layer.addDatabase` does: the work is one bounded statement the server answers or times out,
-/// with no loop of its own between whose items Cancel could be looked at.
-#[cfg(not(target_arch = "wasm32"))]
-fn add_geodatabase_table(
-    s: &mut Session,
-    p: &Value,
-    conn: &rustgis_data::source::sqlserver::Conn,
-    item: &rustgis_data::source::geodatabase::Item,
-    label: &str,
-) -> CmdResult {
-    let read = rustgis_data::source::sqlserver::read_table(conn, item, table_rows()).map_err(|e| e.with_context(label))?;
-    let rows = read.0.features.len();
-    let added = add_read(s, p, read, None)?;
-    Ok(table_result(&added["id"], rows))
-}
-
 /// What adding a registered table answers with: no layer, the table's id, and the rows read as
 /// its `features`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -8451,11 +8531,49 @@ fn named_fallback(
 /// whole. A column of mixed geometry types becomes a layer per type.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, live: rustgis_data::Result<LiveDb>) -> CmdResult {
+    let given = |key: &str| ps(p, key).map(str::trim).filter(|v| !v.is_empty());
+    let live = live.map_err(|e| e.with_context(db.short()))?;
+    let prepared = prepare_live(db, live, given("layer"), given("crs"), p.get("stream"), &s.live_postgis)?;
+    land_prepared(s, p, db, prepared)
+}
+
+/// Adds what [`prepare_live`] read, where the command runs: the window's thread in the desktop
+/// app, as the session's layers change here. It doesn't look at Cancel: the rows of the tables
+/// that are loaded come with the read.
+#[cfg(not(target_arch = "wasm32"))]
+fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, prepared: Prepared) -> CmdResult {
+    match prepared {
+        Prepared::Layers { live, listed, probed, crs, _reservations, _held } => {
+            crs.land(s);
+            land_live(s, p, db, &live, probed, listed)
+        }
+        Prepared::Table(read, _held) => {
+            let rows = read.0.features.len();
+            let added = add_read(s, p, *read, None)?;
+            Ok(table_result(&added["id"], rows))
+        }
+    }
+}
+
+/// Lists the tables of `live` to add (the one `wanted` names, or all with a geometry column) and
+/// probes each, reading the rows of those that are loaded, without the session: where the command
+/// runs, or on the desktop's read thread ([`add_database_ahead`]).
+///
+/// A registered non-spatial table of an enterprise geodatabase is read whole instead (through its
+/// versioned view when it has one), up to [`table_rows`]: one copy of its rows, as any loaded table
+/// holds. Cancel is looked at as its rows are made, not while the server answers or times out.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_live(
+    db: &rustgis_data::source::duckdb::Database,
+    live: LiveDb,
+    wanted: Option<&str>,
+    crs: Option<&str>,
+    stream: Option<&Value>,
+    live_postgis: &std::sync::Arc<std::sync::Mutex<Vec<crate::LivePostgisLayer>>>,
+) -> PreparedDatabase {
     let label = db.short();
     let err = |e: rustgis_data::DataError| e.with_context(&label);
-    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-    let live = live.map_err(err)?;
-    let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty());
+    rustgis_data::progress::check().map_err(err)?;
     // An enterprise geodatabase: a registered table is added whole, as a standalone table; all
     // its classes are added without a name, and the tables it registers are left to be named.
     // A class that can't be read, or is read from another column than its shape column, is said.
@@ -8466,7 +8584,8 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
             let table = rustgis_data::source::sqlserver::geodatabase(conn)
                 .and_then(|catalog| catalog.find(l).filter(|i| i.kind == rustgis_data::source::geodatabase::ItemKind::Table).cloned());
             if let Some(item) = table {
-                return add_geodatabase_table(s, p, conn, &item, &label);
+                let read = rustgis_data::source::sqlserver::read_table(conn, &item, table_rows()).map_err(err)?;
+                return Ok(Prepared::table(read));
             }
             let found = live.find(l).map_err(err)?;
             // A column asked for by name is the one wanted, so only the class's own choice is said.
@@ -8491,30 +8610,26 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
         },
         _ => list_live(&live, wanted).map_err(err)?,
     };
+    rustgis_data::progress::check().map_err(err)?;
     let mut listed = Listed::new(tables, unadded, said, &label)?;
+    // Reserve every PostGIS table fail-closed (`server_id: None`) before `probe_live` opens its
+    // source so a concurrent `pg.exportLayer(replace: true)` cannot slip between probe and
+    // `land_live` (#4975).
     let _reservations: Vec<_> = if matches!(live, LiveDb::Postgis(_)) {
         let original = db.label();
-        listed
-            .tables
-            .iter()
-            .map(|t| {
-                s.reserve_live_postgis(
-                    t.label(),
-                    rustgis_map::source::PostgisOrigin {
-                        database: original.clone(),
-                        table: t.label(),
-                        family: None,
-                        crs: crs.map(str::to_string),
-                    },
-                    None,
-                )
-            })
-            .collect()
+        let origin = |t: &LiveTable| rustgis_map::source::PostgisOrigin {
+            database: original.clone(),
+            table: t.label(),
+            family: None,
+            crs: crs.map(str::to_string),
+        };
+        listed.tables.iter().map(|t| crate::LivePostgisReservation::new(live_postgis.clone(), t.label(), origin(t), None)).collect()
     } else {
         Vec::new()
     };
-    let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs).map_err(err)?;
-    land_live(s, p, db, &live, probed, listed)
+    let mut probed = probe_live(&live, std::mem::take(&mut listed.tables), crs).map_err(err)?;
+    let _held = read_rows(&mut probed, stream).map_err(err)?;
+    Ok(Prepared::Layers { live, listed, probed, crs: CrsNotes::take(), _reservations, _held })
 }
 
 /// The tables of a database named `wanted`, or all of them with a geometry column.
@@ -8564,7 +8679,49 @@ impl Listed {
 #[cfg(not(target_arch = "wasm32"))]
 struct Probed {
     table: LiveTable,
-    families: rustgis_data::Result<Vec<(rustgis_data::source::Family, rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>>)>>,
+    families: rustgis_data::Result<Vec<(rustgis_data::source::Family, rustgis_data::Result<LiveOpened>)>>,
+}
+
+/// An open table of a live database, with its rows when it is loaded rather than read in place
+/// ([`read_rows`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct LiveOpened {
+    source: Box<dyn rustgis_data::source::FeatureSource>,
+    rows: Option<MaterializedDataset>,
+}
+
+/// Reads the rows of the probed tables that are loaded into the project rather than read in place
+/// (`stream`, or by their count), one table after another; Cancel is looked at between them, and as
+/// each table's own read does. A table that can't be read keeps its error, said as it lands. Gives
+/// what counts the rows as held until then.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Result<HeldRows> {
+    let q = converted_part_params("", None, stream);
+    let mut loaded: Vec<&mut LiveOpened> = probed
+        .iter_mut()
+        .filter_map(|t| t.families.as_mut().ok())
+        .flatten()
+        .filter_map(|(_, opened)| opened.as_mut().ok())
+        // An empty one isn't added.
+        .filter(|o| o.source.info().count != Some(0) && matches!(streams_source(o.source.as_ref(), &q), Some((false, _))))
+        .collect();
+    // The readers count the rows as they read them.
+    let rows = loaded.iter().fold(0u64, |n, o| n.saturating_add(o.source.info().count.unwrap_or(0)));
+    rustgis_data::progress::begin(usize::try_from(rows).unwrap_or(usize::MAX));
+    let mut held = HeldRows::default();
+    for opened in &mut loaded {
+        rustgis_data::progress::check()?;
+        let read = match materialize_copy(opened.source.as_ref(), &q, None) {
+            Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
+            read => read,
+        };
+        if let Ok(rows) = &read {
+            held.add(rows);
+        }
+        opened.rows = Some(read);
+    }
+    rustgis_data::progress::check()?;
+    Ok(held)
 }
 
 /// Probes `tables` on a few threads at once, in their order. Cancel stops it between tables; a
@@ -8578,7 +8735,7 @@ fn probe_live(live: &LiveDb, tables: Vec<LiveTable>, crs: Option<&str>) -> rustg
     let probe = |t: &LiveTable| {
         live.families(t).map(|mut families| {
             families.sort_by_key(|f| bottom_first(*f));
-            families.into_iter().map(|family| (family, live.open(t, family, crs))).collect()
+            families.into_iter().map(|family| (family, live.open(t, family, crs).map(|source| LiveOpened { source, rows: None }))).collect()
         })
     };
     let slots: Vec<Mutex<Option<Probed>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -8691,7 +8848,7 @@ fn land_live(
         // A table is empty when none of its families has rows, not when they failed.
         let (mut added, mut failed) = (false, false);
         for (family, src) in families {
-            let src = match src {
+            let LiveOpened { source: src, rows } = match src {
                 Ok(src) => src,
                 Err(e) => {
                     failed = true;
@@ -8733,7 +8890,7 @@ fn land_live(
                 q["stream"] = v.clone();
             }
             let rows_server = src.postgis_rows_server();
-            let r = match add_source_with(s, &q, origin, Some(src), None) {
+            let r = match add_source_read(s, &q, origin, Some(src), rows, None) {
                 Ok(r) => r,
                 Err(e) => {
                     failed = true;
@@ -8989,7 +9146,8 @@ fn materialize_if_not_streamed(src: &dyn rustgis_data::source::FeatureSource, q:
 /// [`rustgis_data::source::split::materialize`] path that [`add_converted_inner`] uses at
 /// landing (#5201). Sorts `out.parts` by [`bottom_first`] so part order matches [`duckdb_parts`].
 ///
-/// Checks Cancel before each part and after the loop and propagates
+/// The rows of each part are counted in `held` as they are read, before the next part's budget is
+/// planned. Checks Cancel before each part and after the loop and propagates
 /// [`rustgis_data::DataError::Cancelled`] immediately so a cancelled run drops all partially
 /// materialized datasets. Non-cancel open and materialization errors are carried per-part so
 /// [`add_converted_inner`] reports or skips them identically to synchronous execution without
@@ -9000,7 +9158,8 @@ fn materialize_sql_parts(
     out: &mut rustgis_data::source::duckdb::Output,
     name: &str,
     database: Option<&rustgis_data::source::duckdb::Database>,
-    stream: Option<bool>,
+    stream: Option<&Value>,
+    held: &mut HeldRows,
 ) -> Result<Vec<PreparedSqlPart>, String> {
     use rustgis_data::source::{duckdb::Database, parquet::ParquetSource};
     let original = match database {
@@ -9009,12 +9168,11 @@ fn materialize_sql_parts(
     };
     let mixed = out.parts.len() > 1;
     out.parts.sort_by_key(|p| bottom_first(p.family));
-    let stream_val = stream.map(|s| json!(s));
     let mut materialized = Vec::with_capacity(out.parts.len());
     for part in &out.parts {
         rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
         let part_name = if mixed { format!("{name} ({})", part.family.label()) } else { name.to_string() };
-        let q = converted_part_params(&part_name, None, stream_val.as_ref());
+        let q = converted_part_params(&part_name, None, stream);
         let read = match ParquetSource::open_converted_path(&part.path, &part_name, original, None) {
             Ok(opened) => materialize_if_not_streamed(&opened, &q),
             Err(rustgis_data::DataError::Cancelled) => {
@@ -9027,6 +9185,9 @@ fn materialize_sql_parts(
         };
         if matches!(read, Some(Err(rustgis_data::DataError::Cancelled))) {
             return Err(super::data_error_message(&rustgis_data::DataError::Cancelled));
+        }
+        if let Some(Ok(rows)) = &read {
+            held.add(rows);
         }
         materialized.push((part.family, read));
     }
@@ -9042,18 +9203,19 @@ fn finish_sql_spec(spec: SqlSpec, mut out: rustgis_data::source::duckdb::Output)
     let SqlSpec { sql, database, crs, name, stream, .. } = spec;
     let full = database.as_ref().map(|d| d.label());
     let mut materialized_parts = Vec::new();
-    let result = match materialize_sql_parts(&mut out, &name, database.as_ref(), stream) {
-        Ok(parts) => {
-            materialized_parts = parts;
-            Ok(out)
-        }
-        Err(e) => {
-            for part in &out.parts {
-                let _ = std::fs::remove_file(&part.path);
+    let result =
+        match materialize_sql_parts(&mut out, &name, database.as_ref(), stream.map(|s| json!(s)).as_ref(), &mut HeldRows::default()) {
+            Ok(parts) => {
+                materialized_parts = parts;
+                Ok(out)
             }
-            Err(e)
-        }
-    };
+            Err(e) => {
+                for part in &out.parts {
+                    let _ = std::fs::remove_file(&part.path);
+                }
+                Err(e)
+            }
+        };
     PreparedSql { sql, database: full, crs, stream: Some(stream), result, materialized_parts, created_layers: Vec::new() }
 }
 
@@ -9265,16 +9427,8 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             for (part, (_, _, _, _, replayed_ds)) in parts.iter_mut().zip(&mut worker_created) {
                 part.replayed_dataset = replayed_ds.take().map(Ok);
             }
-        } else if !prepared_parts.is_empty()
-            && parts.len() == prepared_parts.len()
-            && parts
-                .iter()
-                .zip(&prepared_parts)
-                .all(|(part, (family, _))| matches!(&part.origin, ConvertedOrigin::Duckdb(d) if d.family == *family))
-        {
-            for (part, (_, replayed)) in parts.iter_mut().zip(prepared_parts) {
-                part.replayed_dataset = replayed;
-            }
+        } else {
+            place_read_parts(&mut parts, prepared_parts);
         }
         // The name given names the layer, or the layers by geometry type.
         let mut q = p.clone();
@@ -9356,6 +9510,19 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             s.sql_results.retain(|(r, ..)| *r != id);
         }
         Ok(added)
+    }
+}
+
+/// Gives each of `parts` the rows read of it ahead, when `read` is of the same parts in the same
+/// order; the others are read where they land.
+#[cfg(not(target_arch = "wasm32"))]
+fn place_read_parts(parts: &mut [Converted], read: Vec<PreparedSqlPart>) {
+    let same = parts.len() == read.len()
+        && parts.iter().zip(&read).all(|(part, (family, _))| matches!(&part.origin, ConvertedOrigin::Duckdb(d) if d.family == *family));
+    if same {
+        for (part, (_, rows)) in parts.iter_mut().zip(read) {
+            part.replayed_dataset = rows;
+        }
     }
 }
 
@@ -10246,7 +10413,8 @@ pub(crate) fn add_url(s: &mut Session, p: &Value) -> CmdResult {
             _ => crate::sources::message_with_address(url, &e),
         }
     })?;
-    s.check_continuation(&owner)?;
+    // Not the map: the add itself may go on another than the one in view, as beside a drawing.
+    s.check_continuation_origin(&owner)?;
     Ok(out)
 }
 
@@ -10584,7 +10752,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         if scan {
             return Err(format!("{url}: a PMTiles archive is tiles, not a picture: it can't be opened as a scan"));
         }
-        let mut q = json!({"url": url, "kind": "pmtiles", "top": true});
+        let mut q = json!({"url": url, "kind": "pmtiles", "top": true, "zoom": p.get("zoom")});
         if let Some(n) = ps(p, "name") {
             q["name"] = json!(n);
         }
@@ -11917,10 +12085,13 @@ fn add_remote(s: &mut Session, p: &Value, url: &str, src: Box<dyn rustgis_data::
     s.notify(format!("{unique}: {count} features, read in place by range from its address, a view at a time"), false);
     // Framed when it is the map's first layer, unless told to keep the view (a catalog's data for
     // the view, such as Overture's).
-    if b(p, "zoom").unwrap_or(empty_before) && !info.extent.is_empty() {
-        s.zoom_to(&info.extent);
+    let zoomed = b(p, "zoom").unwrap_or(empty_before) && !info.extent.is_empty() && s.zoom_to(&info.extent);
+    let mut out = json!({"layer": id, "layers": [id], "features": info.count, "streamed": true, "inPlace": true});
+    // Said when asked for: a file whose header has no extent goes on a new map without framing it.
+    if b(p, "zoom") == Some(true) {
+        out["zoomed"] = json!(zoomed);
     }
-    Ok(json!({"layer": id, "layers": [id], "features": info.count, "streamed": true, "inPlace": true}))
+    Ok(out)
 }
 
 /// The name of the layer the map's terrain takes its heights from, when it has one.
@@ -16300,6 +16471,180 @@ pub(crate) fn external_dataset_selector(command: &str) -> bool {
 mod tests {
     use crate::Session;
     use serde_json::json;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::{LiveOpened, LiveTable, Probed, read_rows};
+    #[cfg(not(target_arch = "wasm32"))]
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+
+    /// A database table of `n` points that counts its reads, and fails them when `n` is 1.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Rows(rustgis_data::source::SourceInfo, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl rustgis_data::source::FeatureSource for Rows {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            &self.0
+        }
+        fn read(&self, _: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = self.0.count.unwrap_or(0);
+            if n == 1 {
+                return Err(rustgis_data::DataError::Format("the server went away".into()));
+            }
+            let mut ds = Dataset::new("rows", GeometryType::Point, Vec::new());
+            for i in 0..n {
+                ds.push(Some(Geometry::Point(Coord::new(i as f64, 1.0))), Vec::new());
+            }
+            Ok(rustgis_data::source::Batch {
+                features: ds.features.iter().cloned().collect(),
+                matched: n,
+                complete: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// What is read ahead of a database is looked through for missing-value codes there, so its
+    /// landing reads no column on the window's thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_database_read_ahead_is_looked_through_before_it_lands() {
+        use rustgis_data::{Field, FieldType, Value, missing_codes::looks, source::duckdb};
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for v in [-99997.0, -99997.0, -99997.0, 7.0] {
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Float(v)]);
+        }
+        let out = duckdb::Output { parts: Vec::new(), skipped: 0, other_family: 0 };
+        let parts = vec![(rustgis_data::source::Family::Points, Some(Ok((ds.clone(), Default::default()))))];
+        let table = duckdb::Table { schema: "main".into(), name: "t".into() };
+        let file = super::ConvertedFile {
+            stamp: None,
+            total: 1,
+            skipped: Vec::new(),
+            non_spatial: 0,
+            converted: vec![(table, Ok((out, parts)))],
+            crs: Default::default(),
+            held: Default::default(),
+        };
+        let file: super::PreparedFile = Ok(file);
+        let server: super::PreparedDatabase = Ok(super::Prepared::table((unshared(&ds), Default::default())));
+        // Counted as held until it lands, as other tables' rows are.
+        let Ok(super::Prepared::Table(read, held)) = &server else { panic!("the table as read") };
+        assert!(held.0.bytes() > 0);
+        assert_eq!(held.0.bytes(), read.0.features.held_bytes() as u64);
+        for read in [&file as &(dyn std::any::Any + Send), &server] {
+            let before = looks();
+            super::look_for_missing_codes(read);
+            assert!(looks() > before);
+        }
+        let Ok(file) = file else { panic!("the file as read") };
+        let Some(Ok((landed, _))) = &file.converted[0].1.as_ref().unwrap().1[0].1 else { panic!("its rows") };
+        let before = looks();
+        let _ = landed.missing_codes();
+        assert_eq!(looks(), before, "what was found is kept with the rows");
+    }
+
+    /// The rows of each part of a DuckDB table are counted as held before the next part is read, so
+    /// its budget plans for them: a read cancelled in the second part has counted the first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_converted_tables_parts_are_counted_as_each_is_read() {
+        use rustgis_data::source::{Family, duckdb};
+        let dir = std::env::temp_dir().join(format!("rustgis-parts-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ds = Dataset::new("t", GeometryType::Point, Vec::new());
+        (0..20).for_each(|i| ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), Vec::new()));
+        let part = |name: &str, family| {
+            let path = dir.join(name);
+            std::fs::write(&path, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+            duckdb::Part { path, family, count: 20, zm_dropped: 0 }
+        };
+        let parts = vec![part("a.parquet", Family::Points), part("b.parquet", Family::Lines)];
+        let mut out = duckdb::Output { parts, skipped: 0, other_family: 0 };
+        let mut read = |look: u64| {
+            let control = rustgis_analysis::control::Control::cancelled_at_look(look);
+            let mut held = super::HeldRows::default();
+            let done = rustgis_analysis::run_under("t", &control, || super::materialize_sql_parts(&mut out, "t", None, None, &mut held));
+            (done.is_ok(), held.0.bytes())
+        };
+        let (done, all) = read(u64::MAX);
+        assert!(done && all > 0);
+        let cancelled: Vec<u64> = (1..500).map(&mut read).take_while(|(done, _)| !done).map(|(_, bytes)| bytes).collect();
+        assert!(cancelled.contains(&(all / 2)), "{cancelled:?} of {all}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `ds` with rows of its own, not looked through.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unshared(ds: &Dataset) -> Dataset {
+        let mut own = Dataset::new("own", ds.geometry_type, ds.fields.clone());
+        for (row, f) in ds.features.iter().enumerate() {
+            own.push(f.geometry.clone(), vec![ds.value(row, 0).into()]);
+        }
+        own
+    }
+
+    /// The rows of a database's small tables are read with the probe, off the window's thread in
+    /// the desktop app (#4605): not those of a table read in place, asked for or by its count, nor
+    /// of an empty one. A table that fails keeps its error; Cancel ends the add.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_databases_small_tables_are_read_with_the_probe() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let probed = |counts: &[u64]| {
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let one = |n: &u64| {
+                let info = rustgis_data::source::SourceInfo {
+                    name: "rows".into(),
+                    format: "test",
+                    geometry_type: GeometryType::Point,
+                    fields: Vec::new(),
+                    extent: rustgis_data::Extent::new(0.0, 1.0, 9.0, 1.0),
+                    count: Some(*n),
+                    crs: "EPSG:4326".into(),
+                    indexed: true,
+                    notes: Default::default(),
+                    zm_dropped: false,
+                    crs_block: None,
+                };
+                let table = rustgis_data::source::mysql::Table {
+                    schema: "gis".into(),
+                    name: "rows".into(),
+                    column: "geom".into(),
+                    kind: "point".into(),
+                    current: true,
+                    several: false,
+                };
+                let source = Box::new(Rows(info, reads.clone()));
+                let families = Ok(vec![(rustgis_data::source::Family::Points, Ok(LiveOpened { source, rows: None }))]);
+                Probed { table: LiveTable::Mysql(table), families }
+            };
+            (counts.iter().map(one).collect::<Vec<_>>(), reads)
+        };
+        let rows = |t: &Probed| match &t.families.as_ref().unwrap()[0].1.as_ref().unwrap().rows {
+            None => "in place".to_string(),
+            Some(Ok((ds, _))) => ds.features.len().to_string(),
+            Some(Err(e)) => e.to_string(),
+        };
+        let (mut tables, _) = probed(&[3, 0, 1, u64::MAX, 2]);
+        let held = read_rows(&mut tables, None).unwrap();
+        // The rows waiting to land are counted as held, for the next table's budget and others'.
+        let bytes = |t: &Probed| match &t.families.as_ref().unwrap()[0].1.as_ref().unwrap().rows {
+            Some(Ok((ds, _))) => ds.features.held_bytes() as u64,
+            _ => 0,
+        };
+        assert!(held.0.bytes() > 0);
+        assert_eq!(held.0.bytes(), tables.iter().map(bytes).sum::<u64>());
+        let failed = rustgis_data::DataError::Format("the server went away".into()).to_string();
+        assert_eq!(tables.iter().map(rows).collect::<Vec<_>>(), ["3", "in place", &failed, "in place", "2"]);
+        let (mut tables, reads) = probed(&[3]);
+        read_rows(&mut tables, Some(&json!(true))).unwrap();
+        assert_eq!((rows(&tables[0]).as_str(), reads.load(Relaxed)), ("in place", 0));
+        let _stop = rustgis_data::progress::also_stop_when(std::sync::Arc::new(true.into()));
+        assert!(matches!(read_rows(&mut tables, None), Err(rustgis_data::DataError::Cancelled)));
+        assert_eq!(reads.load(Relaxed), 0);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

@@ -303,6 +303,8 @@ pub struct Background {
 
 /// The widest a background's outline may be (points), as a rectangle's.
 pub const MAX_BACKGROUND_WIDTH: f64 = 50.0;
+/// The most a rectangle's corners are rounded by (mm).
+pub const MAX_CORNER_RADIUS: f64 = 50.0;
 /// The largest corner radius a background takes (mm), as a rectangle's.
 pub const MAX_BACKGROUND_RADIUS: f64 = 50.0;
 /// The farthest a background reaches past its element's box on each side (mm).
@@ -828,7 +830,7 @@ impl Layout {
         let find = || {
             let series = self.series.as_ref()?;
             let ElementKind::MapFrame { map, .. } = &self.element(series.frame)?.kind else { return None };
-            let layer = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?.layer_by_name(&series.layer)?;
+            let layer = maps.iter().find(|m| m.is_called(map))?.layer_by_name(&series.layer)?;
             Some((layer, layer.dataset.field_index(&series.name_field)))
         };
         let Some((layer, field)) = find() else { return Ok(None) };
@@ -1067,6 +1069,7 @@ impl Layout {
         let mut next = self.elements.iter().map(|e| e.id).filter(|id| *id <= MAX_ID).max().unwrap_or(0).saturating_add(1);
         let mut changed = Vec::with_capacity(self.elements.len());
         let mut mgrs_off = 0usize;
+        let mut pictures_dropped = 0usize;
         let mut label_positions_unread = 0usize;
         let mut styles_unread = 0usize;
         let mut halos_unread = 0usize;
@@ -1128,6 +1131,13 @@ impl Layout {
                 e.h = finite_or(e.h, 20.0).clamp(MIN_ELEMENT_MM, 5000.0);
                 e.x = finite_or(e.x, 0.0).clamp(-5000.0, 5000.0);
                 e.y = finite_or(e.y, 0.0).clamp(-5000.0, 5000.0);
+            }
+            // (Titles are cut below, and said as cut: not adjusted elements too.)
+            match &mut before.kind {
+                ElementKind::Legend { title, .. } | ElementKind::Colorbar { title, .. } | ElementKind::Chart { title: Some(title), .. } => {
+                    cut_to(title, MAX_TITLE_CHARS);
+                }
+                _ => {}
             }
             // Counted by `styles_unread` and said as a loss: not an adjusted element too.
             if let ElementKind::Legend { styles, .. } = &mut before.kind {
@@ -1215,6 +1225,11 @@ impl Layout {
                                 // (Counted and said on its own: not an adjusted element too.)
                                 b.label_position = LabelPosition::Inside;
                             }
+                            // A system's text past what a command takes means nothing cut: dropped, so
+                            // the grid is drawn in the map's.
+                            if g.crs.as_deref().is_some_and(|c| c.trim().chars().count() > MAX_GRID_CRS) {
+                                g.crs = None;
+                            }
                             // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
                             // graticule, or with another system named (only a hand-edited file has
                             // either), they are left off, and counted on their own.
@@ -1252,6 +1267,7 @@ impl Layout {
                     class_details,
                     patches,
                     show_counts,
+                    title,
                     subtitle,
                     sizes,
                     patch_width,
@@ -1267,9 +1283,8 @@ impl Layout {
                         .clamp(*LEGEND_PATCH_WIDTH_RANGE.start(), *LEGEND_PATCH_WIDTH_RANGE.end());
                     *patch_height = finite_or(*patch_height, LEGEND_PATCH_HEIGHT_PT)
                         .clamp(*LEGEND_PATCH_HEIGHT_RANGE.start(), *LEGEND_PATCH_HEIGHT_RANGE.end());
-                    let end = subtitle.char_indices().nth(MAX_LEGEND_SUBTITLE_CHARS).map_or(subtitle.len(), |(i, _)| i);
-                    cut |= end < subtitle.len();
-                    subtitle.truncate(end);
+                    cut |= cut_to(title, MAX_TITLE_CHARS);
+                    cut |= cut_to(subtitle, MAX_LEGEND_SUBTITLE_CHARS);
                     *show_counts = show_counts.kept();
                     *sizes = sizes.kept();
                     *patch_shape = patch_shape.kept();
@@ -1363,7 +1378,8 @@ impl Layout {
                     cut |= end < text.len();
                     text.truncate(end);
                 }
-                ElementKind::Colorbar { text_size, decimals, .. } => {
+                ElementKind::Colorbar { title, text_size, decimals, .. } => {
+                    cut |= cut_to(title, MAX_TITLE_CHARS);
                     *text_size = layout_text_in_range(*text_size, COLORBAR_TEXT_PT);
                     // A file's invalid count is read as a marker: back to automatic.
                     *decimals = match *decimals {
@@ -1381,7 +1397,8 @@ impl Layout {
                 // range's scale (#5314) ends at any number, kept too for bars with a second field,
                 // which may be a range again; the names of its ends are cut at the most characters a
                 // command gives them.
-                ElementKind::Chart { max, bar_outline, field2, end_names, .. } => {
+                ElementKind::Chart { title, max, bar_outline, field2, end_names, .. } => {
+                    cut |= title.as_mut().is_some_and(|title| cut_to(title, MAX_TITLE_CHARS));
                     if !range && field2.is_none() {
                         *max = chart_max(*max);
                     }
@@ -1427,9 +1444,11 @@ impl Layout {
                         label.truncate(end);
                     }
                 }
-                ElementKind::Rectangle { width, .. } | ElementKind::Ellipse { width, .. } => {
-                    *width = finite_or(*width, 1.0).clamp(0.0, 50.0)
+                ElementKind::Rectangle { width, radius, .. } => {
+                    *width = finite_or(*width, 1.0).clamp(0.0, 50.0);
+                    *radius = finite_or(*radius, 0.0).clamp(0.0, MAX_CORNER_RADIUS);
                 }
+                ElementKind::Ellipse { width, .. } => *width = finite_or(*width, 1.0).clamp(0.0, 50.0),
                 ElementKind::Line { width, points, .. } => {
                     *width = finite_or(*width, 1.0).clamp(0.1, 50.0);
                     if clamp_line_points(points) {
@@ -1462,6 +1481,15 @@ impl Layout {
                 ElementKind::Profile(p) => cut |= p.clamp(),
                 ElementKind::Bivariate(key) => cut |= key.clamp(),
                 _ => {}
+            }
+            // An image larger than a presentation keeps, which is a little past what the commands
+            // accept (so only a hand-edited file has one), is dropped as a presentation's is: it
+            // would be copied and decoded to draw the page.
+            if let ElementKind::Picture { image, .. } = &mut e.kind
+                && image.len() > crate::presentation::MAX_IMAGE
+            {
+                *image = Default::default();
+                pictures_dropped = pictures_dropped.saturating_add(1);
             }
             // A map frame draws its map and its paper itself: a background on one (a hand-edited
             // file) is dropped.
@@ -1571,6 +1599,7 @@ impl Layout {
             halos_unread,
             turns_dropped,
             fonts_unread,
+            pictures_dropped,
         }
     }
 }
@@ -1578,10 +1607,10 @@ impl Layout {
 /// What [`Layout::clamp`] changed in a layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutRepairs {
-    /// Elements kept with a value brought into range, a new id, a reference cleared, or a unit
-    /// label's line breaks replaced.
+    /// Elements kept with a value brought into range, a new id, a reference or a grid's coordinate
+    /// system cleared, or a unit label's line breaks replaced.
     pub elements_adjusted: usize,
-    /// Elements with a name, text, polygon or curve points, section lines, extent indicators,
+    /// Elements with a name, title, text, polygon or curve points, section lines, extent indicators,
     /// legend exclusions, scale bar unit labels or legend labels cut to their limits, or map frame grids
     /// past the fourth left undrawn (the same element may count as adjusted too).
     pub elements_cut: usize,
@@ -1607,6 +1636,8 @@ pub struct LayoutRepairs {
     pub label_positions_unread: usize,
     /// Elements whose font name couldn't be kept as the file had it, left without one.
     pub fonts_unread: usize,
+    /// Pictures whose image was larger than [`crate::presentation::MAX_IMAGE`], left without it.
+    pub pictures_dropped: usize,
 }
 
 impl LayoutRepairs {

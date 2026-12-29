@@ -125,7 +125,7 @@ fn durable_identifier_addresses_are_cleaned_and_counted() {
     project.notebooks.push(Notebook {
         name: "Identifiers".into(),
         jupyter: None,
-        cells: vec![Cell { kind: CellKind::Code, source, output: None, error: false, jupyter: None }],
+        cells: vec![Cell { kind: CellKind::Code, source, output: None, error: false, jupyter: None, ran: None }],
     });
     project.tasks.push(Task {
         name: "Identifiers".into(),
@@ -232,6 +232,7 @@ fn marked() -> Session {
             output: Some(format!("source {url}")),
             error: true,
             jupyter: None,
+            ran: None,
         }],
     });
     let mut pres = Presentation::default();
@@ -359,7 +360,7 @@ fn durable_clean_and_opaque_content_keep_their_meaning() {
     let notebook = Notebook {
         name: "Python".into(),
         jupyter: Some(std::sync::Arc::new(json!({"metadata":{"kernelspec":{"language":"python"}}}))),
-        cells: vec![Cell { kind: CellKind::Code, source: source.clone(), output: None, error: false, jupyter: None }],
+        cells: vec![Cell { kind: CellKind::Code, source: source.clone(), output: None, error: false, jupyter: None, ran: None }],
     };
     let (text, report) = durable::output_owned(notebook, |n| serde_json::to_string(n).map_err(|e| e.to_string())).unwrap();
     assert!(text.contains(SECRET) && report.notices().is_empty());
@@ -531,6 +532,35 @@ fn durable_future_documents_keep_their_exact_text_unchecked() {
     let (clean, report) = crate::roles::command("project.openText", &json!({"text":malformed}), 0);
     assert_eq!(clean.unwrap()["text"], "[parameters withheld]", "malformed credential-bearing text keeps its existing handling");
     assert_eq!((report.withheld, report.unchecked), (1, 0));
+}
+
+/// A cleaned notebook or presentation keeps the header its typed copy hasn't, or an older reader
+/// would open it and drop what the header is there to say (#2008).
+#[test]
+fn a_cleaned_notebook_or_presentation_keeps_what_it_requires() {
+    let s = marked();
+    for (id, written) in [
+        ("notebook.open", serde_json::to_value(&s.project.notebooks[0]).unwrap()),
+        ("presentation.import", serde_json::to_value(&s.project.presentations[0]).unwrap()),
+    ] {
+        let mut document = written.clone();
+        assert!(document.to_string().contains(SECRET), "{id}");
+        document["format"] = json!(1);
+        document["requires"] = json!(["layout-text-statistics"]);
+        let clean = |document: &Value| {
+            let (clean, report) = crate::roles::command(id, &json!({"text": document.to_string()}), 0);
+            (clean.unwrap()["text"].as_str().unwrap().to_owned(), report)
+        };
+        let (text, _) = clean(&document);
+        let cleaned: Value = serde_json::from_str(&text).unwrap();
+        assert!(!text.contains(SECRET), "{id}: {text}");
+        assert_eq!((&cleaned["format"], &cleaned["requires"]), (&document["format"], &document["requires"]), "{id}");
+        // None where it had none; and one that holds a credential isn't written.
+        let cleaned: Value = serde_json::from_str(&clean(&written).0).unwrap();
+        assert!(cleaned.get("format").is_none() && cleaned.get("requires").is_none(), "{id}");
+        document["requires"] = json!([format!("https://u:{SECRET}@x.example/")]);
+        assert!(!clean(&document).0.contains(SECRET), "{id}");
+    }
 }
 
 /// A script line that doesn't read and holds a secret keeps only its command id, read as Run

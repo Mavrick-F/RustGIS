@@ -350,16 +350,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
             .unwrap_or_default(),
         Opened::Notebook => crate::cmd::notebook::parse(text, "Notebook")
             .ok()
-            .filter(|notebook| notebook.language().is_none())
-            .map(|notebook| {
-                let lines = notebook
-                    .cells
-                    .iter()
-                    .filter(|cell| cell.kind == crate::cmd::notebook::CellKind::Code)
-                    .flat_map(|cell| cell.source.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES))
-                    .filter_map(|line| crate::script_line(line)?.ok());
-                commands_capabilities_at(lines, depth, reads)
-            })
+            .map(|notebook| notebook_requires(&notebook, depth, reads))
             .unwrap_or_default(),
         Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
         Opened::LayerFile => {
@@ -372,6 +363,37 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
             .map(|()| layer_text_requires(text).unwrap_or_else(|| map_text_requires(text, depth, reads)))
             .unwrap_or_default(),
     }
+}
+
+/// What the lines of a notebook's command cells require; a notebook in another language, nothing.
+fn notebook_requires(notebook: &crate::cmd::notebook::Notebook, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
+    if notebook.language().is_some() {
+        return Vec::new();
+    }
+    let lines = notebook
+        .cells
+        .iter()
+        .filter(|cell| cell.kind == crate::cmd::notebook::CellKind::Code)
+        .flat_map(|cell| cell.source.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES))
+        .filter_map(|line| crate::script_line(line)?.ok());
+    commands_capabilities_at(lines, depth, reads)
+}
+
+/// The notebook file of `notebook`, for the file `out` describes.
+pub(crate) fn notebook_json(notebook: &crate::cmd::notebook::Notebook, out: Output<'_>) -> Result<Vec<u8>, String> {
+    pretty_with_needs(notebook_requires(notebook, 0, &OpenedReads::default()), notebook, out)
+}
+
+/// The presentation file of `presentation`, for the file `out` describes.
+pub(crate) fn presentation_json(presentation: &rustgis_map::presentation::Presentation, out: Output<'_>) -> Result<Vec<u8>, String> {
+    let requires = if presentation_uses_text_statistics(presentation) { vec!["layout-text-statistics"] } else { Vec::new() };
+    pretty_with_needs(requires, presentation, out)
+}
+
+/// `value` with a header listing what it `requires`; without one when that is nothing, as such
+/// files were always written.
+fn pretty_with_needs<T: Serialize>(requires: Vec<&'static str>, value: &T, out: Output<'_>) -> Result<Vec<u8>, String> {
+    if requires.is_empty() { out.json_pretty(value) } else { out.json_pretty(&Item { format: FORMAT, requires, value }) }
 }
 
 /// What the layer file in `text` requires, a group's or one layer's; `None` for text that is
@@ -953,6 +975,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
     ("layout-map-graticule", command_hides_graticule),
+    ("layout-frame-theme", command_themes_frames),
     ("layout-extent-fill", command_fills_extents),
     ("layout-frame-layer-shape", command_shapes_frames_by_layer),
     ("layout-frame-shape-buffer", command_buffers_frame_shapes),
@@ -997,6 +1020,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layer-tone-mask", command_masks_tone),
     ("tile-resampling", command_resamples_tiles),
     ("tile-source-style", command_styles_tiles),
+    ("pmtiles-flavour", command_chooses_flavour),
     ("tile-mask", command_masks_tiles),
     ("earth-engine-source", command_computes_in_earth_engine),
     ("earth-engine-composite", command_composites_in_earth_engine),
@@ -1648,6 +1672,15 @@ fn command_styles_tiles(id: &str, params: &Value) -> bool {
     }
 }
 
+/// An older reader keeps the generated layers but replays Add with the automatic style.
+fn command_chooses_flavour(id: &str, params: &Value) -> bool {
+    match id {
+        "map.addTiles" => params.get("flavour").is_some_and(|v| !v.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_chooses_flavour)),
+        _ => false,
+    }
+}
+
 /// A saved `map.setTiles`, `map.addTiles` or `service.add` masking a tile layer by a polygon layer
 /// (#2530): an older reader runs it without the key, saying nothing, so the layer would draw whole.
 /// Null or "" is what an older reader keeps.
@@ -2240,6 +2273,23 @@ fn command_hides_graticule(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame that leaves out its map's graticule.
 fn hide_graticule_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.hides_graticule()
+}
+
+/// A layout command that gives a map frame a map theme to follow (#4887): an older reader ignores
+/// `theme`, and a frame saved with it, drawing what the map shows. Any value but `null` counts, as
+/// `null` asks for none.
+fn command_themes_frames(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" | "layout.update" => params.get("theme").is_some_and(|v| !v.is_null()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"theme\""], frame_theme_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_themes_frames)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame that follows a map theme.
+fn frame_theme_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.theme().is_some()
 }
 
 /// A layout command that fills an extent indicator (#4019): an older reader refuses the key (on
@@ -4877,6 +4927,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         read_notices: _,
         styles_unread: _,
         unread_rasters: _,
+        converted_tile_settings: _,
         halos_unread: _,
         turns_dropped: _,
         format: _,
@@ -5102,6 +5153,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
         (elements().any(hide_graticule_features), "layout-map-graticule"),
+        (elements().any(frame_theme_features), "layout-frame-theme"),
         (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
         (elements().any(frame_shape_buffer_features), "layout-frame-shape-buffer"),
@@ -6855,6 +6907,7 @@ mod tests {
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-map-graticule"], "layout.update", json!({"element": 1, "mapGraticule": false})),
+            (&["layout-frame-theme"], "layout.update", json!({"element": 1, "theme": "Dry"})),
             (
                 &["layout-extent-indicators", "layout-extent-fill"],
                 "layout.addElement",
@@ -6959,6 +7012,8 @@ mod tests {
             (&["tile-source-style"], "map.setTiles", json!({"layers": ["roads"]})),
             (&["tile-source-style"], "map.setTiles", json!({"styleLayers": null})),
             (&[], "map.addTiles", json!({"layers": ["roads"]})),
+            (&["pmtiles-flavour"], "map.addTiles", json!({"flavour": "light"})),
+            (&[], "map.addTiles", json!({"flavour": null})),
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
             (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
             (&["earth-engine-source"], "ee.renew", json!({})),
@@ -7263,7 +7318,7 @@ mod tests {
             labels: l.labels.clone(),
             transparency: 0.0,
             stroke_repairs: Default::default(),
-            levels_unread: 0,
+            levels_unread: Default::default(),
         };
         serde_json::to_string(&[item]).unwrap()
     }

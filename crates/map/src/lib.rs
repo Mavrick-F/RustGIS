@@ -533,12 +533,12 @@ pub struct Layer {
     pub stroke_reads: StrokeReads,
 }
 
-/// How many of a layer's fill and outline levels were read as other than saved
-/// ([`fills::de_level`]): all of them, and those in its renderer, which a style taken from it keeps.
+/// What of a layer was read other than saved ([`fills::Unread`]): all of it, and what is in its
+/// renderer, which a style taken from it keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LevelsUnread {
-    pub all: u32,
-    pub in_renderer: u32,
+    pub all: fills::Unread,
+    pub in_renderer: fills::Unread,
 }
 
 /// Saved stroke repairs, with the renderer's share kept for styles imported from this layer.
@@ -552,7 +552,7 @@ thread_local! {
     /// Stroke repairs of the renderer currently read for a layer.
     static RENDERER_STROKES: std::cell::Cell<symbology::StrokeRepairs> = const { std::cell::Cell::new(symbology::StrokeRepairs { dropped: 0, adjusted: 0 }) };
     /// [`LevelsUnread::in_renderer`] of the layer being read, from [`de_renderer_counted`].
-    static RENDERER_LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RENDERER_LEVELS: std::cell::Cell<fills::Unread> = const { std::cell::Cell::new(fills::Unread { levels: 0, settings: 0 }) };
 }
 
 /// A layer's renderer, its levels read as other than saved counted apart too.
@@ -577,8 +577,7 @@ impl<'de> Deserialize<'de> for Layer {
         let renderer_strokes = RENDERER_STROKES.take();
         let in_renderer = RENDERER_LEVELS.take();
         let mut layer = read?;
-        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        layer.levels_unread = LevelsUnread { all: count(all), in_renderer: count(in_renderer) };
+        layer.levels_unread = LevelsUnread { all, in_renderer };
         layer.stroke_reads = StrokeReads { all: strokes, renderer: renderer_strokes };
         Ok(layer)
     }
@@ -2448,6 +2447,28 @@ impl Layer {
         self.trim_display_levels(self.lod_budget());
     }
 
+    /// Takes what [`Layer::projected_in`] worked out for `key` on `copy`, a copy of this layer
+    /// drawn from its own rows: there is no projected copy to share then, only their extents.
+    /// Whether it did.
+    pub fn take_own_extents(&mut self, copy: &Layer, key: &str) -> bool {
+        let crs = self.dataset.coord_crs();
+        if self.is_cached(key)
+            || !copy.projected_own
+            || !copy.is_cached(key)
+            || crs != copy.dataset.coord_crs()
+            || !self.dataset.features.shares_geometry(&copy.dataset.features)
+        {
+            return false;
+        }
+        self.display = None;
+        self.projected_own = true;
+        self.projected = copy.projected.clone();
+        (self.projected_extents, self.projected_vertices) = (copy.projected_extents.clone(), copy.projected_vertices);
+        self.flat_unplaced = Unplaced::new(self, Ok(0));
+        self.after_fill(key, crs);
+        true
+    }
+
     /// Web Mercator copies of every geometry (see [`Layer::projected_in`]).
     pub fn projected(&mut self) -> Shapes<'_> {
         self.projected_in(&projection::Flat::Mercator, "mercator")
@@ -4041,6 +4062,10 @@ pub struct Map {
     /// ([`Map::leave_reads`]).
     #[serde(skip)]
     reads_left: bool,
+    /// What the frames of a page being drawn call it, when it is a copy showing a map theme
+    /// ([`Map::is_called`]). None for the project's own maps.
+    #[serde(skip)]
+    drawn_as: Option<String>,
 }
 
 fn earth() -> String {
@@ -4147,6 +4172,7 @@ impl Map {
             instance_id: _,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = self;
         layers.iter().any(|l| l.any_saved_crs(pred))
     }
@@ -4199,6 +4225,7 @@ impl Map {
             instance_id: next_layer_instance(),
             group_instances: Default::default(),
             reads_left: false,
+            drawn_as: None,
         }
     }
 
@@ -6713,7 +6740,8 @@ fn de_no_fill<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NoFill>, 
     }
     Ok(match Option::<Read>::deserialize(d)? {
         Some(Read::Known(how)) => Some(how),
-        Some(Read::Other(_)) | None => None,
+        Some(Read::Other(_)) => fills::kept_or_unread(true, None),
+        None => None,
     })
 }
 
@@ -6721,7 +6749,8 @@ fn de_no_fill<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NoFill>, 
 /// than failing the whole project; Restore Fill then says what it couldn't put back. Fills left
 /// out so count none of their levels.
 fn de_hidden_fills<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<HiddenFills>, D::Error> {
-    Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| fills::counted_if_read(|| serde_json::from_value(v)).ok()))
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| fills::kept_or_unread(true, fills::counted_if_read(|| serde_json::from_value(v)).ok())))
 }
 
 /// [`HiddenFills::class_fills`] read as a layer's own fill stacks are: each stack at most
@@ -6735,6 +6764,7 @@ fn de_class_fills<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(symbolo
 /// Reads a layer's reference scale as `layer.referenceScale` would leave it: one out of
 /// [`REFERENCE_SCALES`] (or not a number) is none. A project file is hostile input.
 fn de_reference_scale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    // (The engine says it, with the layers it is of: `refused_reference_scales`.)
     let v: Option<f64> = Option::deserialize(d)?;
     Ok(v.filter(|r| (REFERENCE_SCALES.0..=REFERENCE_SCALES.1).contains(r)))
 }
@@ -6775,6 +6805,7 @@ impl Map {
             instance_id: _,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = self;
         let mut out = Vec::new();
         for (group, g) in service_groups.iter().enumerate() {
@@ -8355,6 +8386,18 @@ mod tests {
         assert!(lod::vertices(&thinned) < n / 40);
         let Geometry::Line(parts) = &thinned else { panic!("a line") };
         assert_eq!((parts[0][0], *parts[0].last().unwrap()), (run[0], *run.last().unwrap()));
+        // A copy's extents, worked out elsewhere, are taken rather than made again (#2008), but not
+        // for another system of the same rows.
+        let mut fresh = Layer::new(2, l.dataset.clone());
+        fresh.take_own_extents(&l, "other");
+        assert!(!fresh.is_cached("utm") && !fresh.is_cached("other"));
+        fresh.take_own_extents(&l, "utm");
+        assert!(fresh.is_cached("utm") && std::sync::Arc::ptr_eq(&fresh.projected_extents, &l.projected_extents));
+        assert!(matches!(fresh.projected_cache(), Shapes::Rows(_)));
+        let mut relabelled = Layer::new(3, l.dataset.clone());
+        relabelled.dataset.held_in = Crs::Epsg(25832);
+        relabelled.take_own_extents(&l, "utm");
+        assert!(!relabelled.is_cached("utm"));
         // An edit: the cache is made again, still its rows.
         l.dataset.features.set_geometry(0, Some(Geometry::Line(vec![run[..2].to_vec()])), &mut rustgis_data::ZmDrops::default());
         l.touch_geometry();

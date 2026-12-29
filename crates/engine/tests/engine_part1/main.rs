@@ -7254,7 +7254,7 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         labels: project.maps[0].layers[0].labels.clone(),
         transparency: 0.0,
         stroke_repairs: Default::default(),
-        levels_unread: 0,
+        levels_unread: Default::default(),
     });
     project.offline_areas.push(rustgis_engine::project::OfflineArea {
         id: String::new(),
@@ -14539,6 +14539,22 @@ fn tile_source_layers_can_be_hidden() {
         }
         Vec::new()
     };
+    assert_eq!(found(&mut s), ["parks", "roads"]);
+    // The Format pane's condition is an ordinary style filter. It must survive
+    // reopening and change Identify without hiding the entire source layer.
+    use rustgis_engine::render::rustgis_tiles::style::source_filter::{Condition, set};
+    let mut filtered = vec![
+        json!({"type":"fill","source-layer":"parks","filter":["==","$type","Polygon"]}),
+        json!({"type":"line","source-layer":"roads"}),
+    ];
+    let condition = Condition { field: "name".into(), operator: "==", value: json!("Another park") };
+    assert!(set(&mut filtered, "parks", Some(&condition)));
+    s.run("map.setTiles", &json!({"index":0,"styleLayers":filtered})).unwrap();
+    assert_eq!(found(&mut s), ["roads"]);
+    let mut saved = new_session(Project::default());
+    saved.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    assert_eq!(found(&mut saved), ["roads"]);
+    s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(found(&mut s), ["parks", "roads"]);
     // The named look, then an inline style in its place. A transparent road stays
     // out of identify, and resetting just the style restores the named look.

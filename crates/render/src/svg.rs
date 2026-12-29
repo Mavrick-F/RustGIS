@@ -153,7 +153,7 @@ fn elements(
             } => {
                 let first = layout.first_frame().and_then(|id| layout.element(id)).and_then(|f| match &f.kind {
                     ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } => {
-                        let m = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?;
+                        let m = maps.iter().find(|m| m.is_called(map))?;
                         Some((m, frame_camera(m, *center, *scale, *bearing, *pitch)))
                     }
                     _ => None,
@@ -342,7 +342,7 @@ fn elements(
                 });
             }
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
-                let rx = radius.clamp(0.0, w.min(h) / 2.0);
+                let rx = radius.min(w.min(h) / 2.0).max(0.0);
                 let _ = writeln!(
                     s,
                     r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}"{}{}/>"#,

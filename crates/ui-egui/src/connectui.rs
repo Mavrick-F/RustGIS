@@ -227,24 +227,77 @@ pub(crate) fn stopped(app: &mut RustGisApp) {
     }
 }
 
-/// Literal argument syntax for the shell named beside the copyable command.
-fn shell_arg(text: &str) -> String {
+/// PowerShell treats typographic single quotes as verbatim string delimiters and typographic
+/// double quotes as expandable string delimiters.
+#[cfg(any(windows, test))]
+const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+#[cfg(any(windows, test))]
+const PS_DOUBLE_QUOTES: [char; 4] = ['"', '\u{201C}', '\u{201D}', '\u{201E}'];
+
+/// Literal argument syntax for Windows PowerShell (and Git Bash when safe double quotes apply).
+#[cfg(any(windows, test))]
+fn shell_arg_windows(text: &str) -> String {
     // An agent on Windows may run the line in Git Bash, where '' is lost: double quotes keep an
-    // apostrophe in both shells, unless something else in the path means more in them.
-    #[cfg(windows)]
-    if text.contains('\'') && !text.contains(['$', '`', '"']) && !text.contains("\\\\") {
+    // apostrophe (ASCII or typographic) in both shells, unless something else in the path means
+    // more in them.
+    if text.contains(PS_SINGLE_QUOTES)
+        && !text.contains(['$', '`'])
+        && !text.contains(PS_DOUBLE_QUOTES)
+        && !text.contains("\\\\")
+        && !text.ends_with('\\')
+    {
         return format!("\"{text}\"");
     }
-    #[cfg(windows)]
-    let escaped = text.replace('\'', "''");
-    #[cfg(not(windows))]
-    let escaped = text.replace('\'', "'\\''");
-    format!("'{escaped}'")
+    let mut escaped = String::with_capacity(text.len() + 2);
+    escaped.push('\'');
+    for ch in text.chars() {
+        if PS_SINGLE_QUOTES.contains(&ch) {
+            escaped.push(ch);
+        }
+        escaped.push(ch);
+    }
+    escaped.push('\'');
+    escaped
 }
 
-/// The installed CLI, or its name for the agent to look up in its environment.
+/// Literal argument syntax for the shell named beside the copyable command.
+fn shell_arg(text: &str) -> String {
+    #[cfg(windows)]
+    {
+        shell_arg_windows(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let escaped = text.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
+}
+
+/// A saved agent must launch the AppImage again, never a file from its temporary mount.
+/// The connection test still uses the running app's sibling.
 fn cli() -> String {
-    installed_cli(std::env::current_exe().ok().as_deref()).map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
+    let exe = std::env::current_exe().ok();
+    #[cfg(target_os = "linux")]
+    {
+        cli_with(std::env::var_os("RUSTGIS_APPIMAGE").as_deref(), exe.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        installed_cli(exe.as_deref()).map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cli_with(appimage: Option<&std::ffi::OsStr>, app_exe: Option<&Path>) -> String {
+    if let Some(image) = appimage {
+        return appimage_command(Path::new(image)).to_owned();
+    }
+    installed_cli(app_exe).map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn appimage_command(image: &Path) -> &str {
+    image.to_str().filter(|_| image.is_absolute()).unwrap_or(CLI_NAME)
 }
 
 /// Checks the app's sibling and the fixed macOS installation paths. Only the copied instructions
@@ -881,7 +934,7 @@ fn cli_note(ui: &mut egui::Ui, found: bool) {
 /// lines. Nothing without a relay to attach to.
 fn setup_prompt(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     let Some(port) = app.relay.as_ref().map(|r| r.port()) else { return };
-    cli_note(ui, installed_cli(std::env::current_exe().ok().as_deref()).is_some());
+    cli_note(ui, cli() != CLI_NAME);
     let size = egui::vec2(0.0, 28.0);
     // The page's main button once the user has let agents in; until then that yes is (the relay
     // can also run by the MCP Relay command alone).
@@ -1771,6 +1824,80 @@ echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
         assert_eq!(macos_cli(Some(&home), &brew), Some(manual));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_agent_commands_use_the_image_after_unmount() {
+        use std::os::unix::fs::PermissionsExt;
+        let mount = tempfile::tempdir().unwrap();
+        let run = mount.path().join("AppRun");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux/AppRun"), &run).unwrap();
+        let bin = mount.path().join("usr/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, script) in [("rustgis", r#"printf '%s' "$RUSTGIS_APPIMAGE""#), ("rustgis-cli", r#"printf '%s' "$*""#)] {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let launch = |appimage: Option<&str>, appdir: Option<&Path>, inherited_marker: Option<&str>, args: &[&str]| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(&run).args(args);
+            match appimage {
+                Some(path) => {
+                    cmd.env("APPIMAGE", path);
+                }
+                None => {
+                    cmd.env_remove("APPIMAGE");
+                }
+            }
+            match appdir {
+                Some(path) => {
+                    cmd.env("APPDIR", path);
+                }
+                None => {
+                    cmd.env_remove("APPDIR");
+                }
+            }
+            match inherited_marker {
+                Some(path) => {
+                    cmd.env("RUSTGIS_APPIMAGE", path);
+                }
+                None => {
+                    cmd.env_remove("RUSTGIS_APPIMAGE");
+                }
+            }
+            let result = cmd.output().unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let saved = launch(Some("/opt/My GIS/RustGIS.AppImage"), Some(mount.path()), None, &[]);
+        let image = cli_with(Some(std::ffi::OsStr::new(&saved)), Some(&bin.join("rustgis")));
+        assert_eq!(image, "/opt/My GIS/RustGIS.AppImage");
+        assert_eq!(
+            launch(Some("/opt/My GIS/RustGIS.AppImage"), Some(mount.path()), None, &["mcp", "--attach", "9000"]),
+            "mcp --attach 9000"
+        );
+        assert_eq!(
+            launch(Some("/opt/My GIS/RustGIS.AppImage"), Some(mount.path()), None, &["mcp-register", "--client", "claude"]),
+            "mcp-register --client claude"
+        );
+        // An extracted AppDir run without a matching APPDIR clears any foreign APPIMAGE or stale RUSTGIS_APPIMAGE.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(launch(None, None, Some("/opt/Old/RustGIS.AppImage"), &[]), "");
+        assert_eq!(launch(Some("/opt/Other.AppImage"), None, Some("/opt/Old/RustGIS.AppImage"), &[]), "");
+        assert_eq!(launch(Some("/opt/Other.AppImage"), Some(other.path()), Some("/opt/Old/RustGIS.AppImage"), &[]), "");
+        assert_eq!(cli_with(None, Some(&bin.join("rustgis"))), bin.join("rustgis-cli").display().to_string());
+        // If RUSTGIS_APPIMAGE is set to an invalid or relative value, never leak a temporary mount sibling.
+        assert_eq!(cli_with(Some(std::ffi::OsStr::new("")), Some(&bin.join("rustgis"))), CLI_NAME);
+        assert_eq!(cli_with(Some(std::ffi::OsStr::new("relative/RustGIS.AppImage")), Some(&bin.join("rustgis"))), CLI_NAME);
+        drop(mount);
+        assert!(!run.exists(), "temporary AppImage mount must be gone before checking saved commands");
+        for line in register_commands(&image, &copied_attach_args(9000)) {
+            assert!(line.ends_with("'/opt/My GIS/RustGIS.AppImage' mcp --attach 9000"), "{line}");
+        }
+        assert_eq!(appimage_command(Path::new("")), CLI_NAME);
+        assert_eq!(appimage_command(Path::new("relative/RustGIS.AppImage")), CLI_NAME);
+    }
+
     #[test]
     fn copyable_program_paths_are_literal_shell_arguments() {
         #[cfg(not(windows))]
@@ -1787,6 +1914,20 @@ echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
             // The same in PowerShell and in Git Bash.
             assert_eq!(shell_arg("C:\\O'Brien\\a b.exe"), "\"C:\\O'Brien\\a b.exe\"");
             assert_eq!(shell_arg("\\\\server\\O'Brien\\a.exe"), "'\\\\server\\O''Brien\\a.exe'");
+        }
+        // PowerShell treats typographic single and double quotes as string delimiters too.
+        assert_eq!(shell_arg_windows("C:\\a'b\\$file.exe"), "'C:\\a''b\\$file.exe'");
+        assert_eq!(shell_arg_windows("C:\\O'Brien\\a b.exe"), "\"C:\\O'Brien\\a b.exe\"");
+        assert_eq!(shell_arg_windows("C:\\O\u{2019}Brien\\a b.exe"), "\"C:\\O\u{2019}Brien\\a b.exe\"");
+        assert_eq!(shell_arg_windows("\\\\server\\O'Brien\\a.exe"), "'\\\\server\\O''Brien\\a.exe'");
+        assert_eq!(shell_arg_windows("C:\\O'Brien\\"), "'C:\\O''Brien\\'");
+        for sq in PS_SINGLE_QUOTES {
+            let with_dollar = format!("C:\\a{sq}b\\$file.exe");
+            assert_eq!(shell_arg_windows(&with_dollar), format!("'C:\\a{sq}{sq}b\\$file.exe'"));
+            for dq in PS_DOUBLE_QUOTES {
+                let both = format!("C:\\a{sq}b\\{dq}c{dq}\\cli.exe");
+                assert_eq!(shell_arg_windows(&both), format!("'C:\\a{sq}{sq}b\\{dq}c{dq}\\cli.exe'"));
+            }
         }
     }
 }
