@@ -50,6 +50,7 @@ struct Vertex {
     before: Option<Coord>,
     after: Option<(Coord, usize)>,
     values: [f64; 2],
+    dimensions: [bool; 2],
     source: usize,
 }
 
@@ -73,6 +74,7 @@ impl Source {
         tool: &str,
     ) -> Result<(), String> {
         let source = vertices.len();
+        let dimensions = ordinates.map(|list| list.is_some());
         vertices.try_reserve(geometry.coord_count()).map_err(|e| heights::no_memory(tool, &e))?;
         parts(geometry, |part, ring| {
             let start = vertices.len();
@@ -90,6 +92,7 @@ impl Source {
                     before: previous.map(|&c| project(c)).filter(|c| c.is_finite()),
                     after: next.map(|(&c, n)| (project(c), n)).filter(|(c, _)| c.is_finite()),
                     values,
+                    dimensions,
                     source,
                 });
             }
@@ -131,7 +134,7 @@ impl Source {
                         v.before.into_iter().chain(v.after.map(|(c, _)| c)).map(|end| alignment(v.at, end, at, n)).fold(0.0, f64::max)
                     })
                     .sum::<f64>();
-                Match { vertex: true, along, distance: d, values: v.values, between: false }
+                Match { vertex: true, vertex_dimensions: v.dimensions, along, distance: d, values: v.values, between: false }
             } else {
                 let Some((b, end)) = v.after else { continue };
                 let Some((d, t)) = on_edge(v.at, b, at, within) else { continue };
@@ -140,7 +143,14 @@ impl Source {
                 let [b_z, b_m] = end.values;
                 let blend = |a: f64, b: f64| a * (1.0 - t) + b * t;
                 let along = neighbors.iter().flatten().map(|&n| alignment(v.at, b, at, n).max(alignment(b, v.at, at, n))).sum::<f64>();
-                Match { vertex: false, along, distance: d, values: [blend(a_z, b_z), blend(a_m, b_m)], between: true }
+                Match {
+                    vertex: false,
+                    vertex_dimensions: [false; 2],
+                    along,
+                    distance: d,
+                    values: [blend(a_z, b_z), blend(a_m, b_m)],
+                    between: true,
+                }
             };
             if source != v.source {
                 placed.add(best.take());
@@ -158,19 +168,21 @@ impl Source {
 struct Placed {
     values: [f64; 2],
     between: bool,
-    vertex: bool,
+    vertex_dimensions: [bool; 2],
 }
 
 impl Default for Placed {
     fn default() -> Self {
-        Self { values: [f64::NAN; 2], between: false, vertex: false }
+        Self { values: [f64::NAN; 2], between: false, vertex_dimensions: [false; 2] }
     }
 }
 
 impl Placed {
     fn add(&mut self, found: Option<Match>) {
         let Some(found) = found else { return };
-        self.vertex |= found.vertex;
+        for (dimension, matched) in self.vertex_dimensions.iter_mut().zip(found.vertex_dimensions) {
+            *dimension |= matched;
+        }
         for (slot, value) in self.values.iter_mut().zip(found.values) {
             if slot.is_nan() && value.is_finite() {
                 *slot = value;
@@ -182,6 +194,7 @@ impl Placed {
 
 struct Match {
     vertex: bool,
+    vertex_dimensions: [bool; 2],
     along: f64,
     distance: f64,
     values: [f64; 2],
@@ -344,9 +357,15 @@ impl Notices {
                 }
                 ordinal += 1;
                 self.interpolated += usize::from(placed.between);
+                // A missing value at a source vertex was already missing only if the matched
+                // vertex carried that dimension. A mask vertex may supply M and still lack Z.
                 self.missing += usize::from(
-                    !placed.vertex
-                        && dimensions.iter().zip(kept).zip(placed.values).any(|((active, kept), value)| *active && !kept && value.is_nan()),
+                    dimensions
+                        .into_iter()
+                        .zip(kept)
+                        .zip(placed.vertex_dimensions)
+                        .zip(placed.values)
+                        .any(|(((active, kept), existed), value)| active && !kept && !existed && value.is_nan()),
                 );
                 taken.take_values(placed.values, tool)?;
             }
@@ -361,7 +380,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlay_zm_review_keeps_large_whole_source_without_an_index() {
+    fn overlay_zm_whole_source_skips_index() {
         let g = Geometry::Line(vec![(0..100_000).map(|i| Coord::new(f64::from(i), 0.0)).collect()]);
         let values = Zm::new(Some(vec![1.0; 100_000]), None).unwrap();
         let mut ds = Dataset::new("line", rustgis_data::GeometryType::Polyline, vec![]);

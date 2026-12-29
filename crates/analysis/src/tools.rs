@@ -4266,7 +4266,8 @@ fn clip_on_with_budget(
                 slivers += usize::from(sliver);
                 rounded += usize::from(overlaid);
                 let zm = if f.has_zm() || compatible {
-                    let Some(own) = f.geometry() else { continue };
+                    let own =
+                        f.geometry().ok_or_else(|| format!("Clip: input feature {} is missing the geometry used for its cut", f.id()))?;
                     let (domain, masks_used) = sources.unwrap_or_else(|| (projected_extent(&own), near_of(&own).0));
                     let others = masks_used.iter().filter_map(|&i| mask_sources.get(i)).filter_map(|&r| clip_ds.features.row(r));
                     heights.restore(&c, std::iter::once(f).chain(others.filter(|_| compatible)), domain, "Clip")?
@@ -14751,7 +14752,37 @@ mod tests {
     }
 
     #[test]
-    fn overlay_zm_review_keeps_coincident_points_in_order() {
+    fn clip_counts_missing_dimension_at_mask_vertices() {
+        let make = |name: &str, low, high, z, m| {
+            let c = Coord::new;
+            let ring = vec![c(low, low), c(high, low), c(high, high), c(low, high), c(low, low)];
+            let geometry = Geometry::Polygon(vec![vec![ring]]);
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.record_vertical(rustgis_data::crs_block::CrsBlock::of_epsg(5703));
+            let zm = Zm::new(z, m).unwrap();
+            ds.push_next_shape(Some(rustgis_data::Shape::with_zm(geometry, zm).unwrap()), vec![]);
+            ds
+        };
+        let input = make("input", 0.0, 10.0, Some(vec![-10.0; 5]), None);
+        for has_z in [false, true] {
+            let mask = make("mask", 2.0, 4.0, has_z.then(|| vec![0.0; 5]), Some(vec![20.0, 18.0, 16.0, 14.0, 20.0]));
+            let sources = Map(HashMap::from([("input".into(), input.clone()), ("mask".into(), mask)]));
+            let result = crate::run("clip", &sources, &serde_json::json!({"input":"input", "clip":"mask"})).unwrap();
+            let losses = result.losses.iter().filter(|loss| loss.code == rustgis_data::loss::LossCode::DroppedZm).collect::<Vec<_>>();
+            if has_z {
+                assert!(losses.is_empty(), "{losses:?}");
+            } else {
+                assert!(matches!(losses.as_slice(), [loss] if loss.text.contains("5 point(s)")), "{losses:?}");
+            }
+            let Output::Layer(out) = result.output else { panic!("expected a vector layer") };
+            let zm = out.features.zm(0).unwrap();
+            assert!(zm.m().unwrap().iter().all(|v| (14.0..=20.0).contains(v)));
+            assert!(zm.z().unwrap().iter().all(|v| if has_z { *v == 0.0 } else { v.is_nan() }));
+        }
+    }
+
+    #[test]
+    fn overlay_zm_keeps_coincident_points_in_order() {
         let c = Coord::new;
         let g = Geometry::MultiPoint(vec![c(0.0, -1.0); 2]);
         let vertical = rustgis_data::crs_block::CrsBlock::of_epsg(5703).unwrap();
@@ -14778,7 +14809,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_zm_review_erase_ignores_disjoint_zone_bounds() {
+    fn erase_zm_ignores_disjoint_zone_bounds() {
         let c = Coord::new;
         let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
         let mut input = Dataset::new("input", GeometryType::Polygon, vec![]);
