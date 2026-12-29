@@ -384,7 +384,6 @@ fn arcgis_only_reports_settings_that_affect_drawing() {
     towns["featureTable"]["useSubtypeValue"] = json!(false);
     towns["featureTable"]["subtypeValue"] = json!(42);
     towns["labelVisibility"] = json!(false);
-    towns["labelClasses"] = json!([{"type":"CIMLabelClass","expression":"$feature.name"}]);
     towns["minScale"] = json!(0);
     towns["renderer"] = json!({"type":"CIMSimpleRenderer","patch":"Default","symbol":symbol()});
     towns["renderer"]["symbol"]["symbol"]["symbolLayers"][0]["rotation"] = json!(0);
@@ -397,7 +396,7 @@ fn arcgis_only_reports_settings_that_affect_drawing() {
     towns["renderer"]["symbol"]["symbol"]["symbolLayers"][0]["rotation"] = json!(45);
     let out = s.run(ID, &f.params(towns)).unwrap();
     let notes = out["notes"].as_array().unwrap();
-    for key in ["minScale", "definitionExpression"] {
+    for key in ["minScale", "definitionExpression", "rotation"] {
         assert!(notes.iter().any(|n| n["text"] == key && n["count"] == 1 && n["loss"] == "dropped.arcgis-setting"), "{notes:?}");
     }
 }
@@ -419,13 +418,11 @@ fn arcgis_review_neutral_properties_and_active_settings() {
     towns["vendorExtension"] = json!(false);
     let out = s.run(ID, &f.params(towns)).unwrap();
     let notes = out["notes"].as_array().unwrap();
-    assert_eq!(notes.len(), 4);
-    for (property, code) in [
-        ("selectable", "dropped.arcgis-setting"),
-        ("refreshRate", "dropped.arcgis-setting"),
-        ("vendorExtension", "dropped.arcgis-setting"),
-        ("minScale", "dropped.arcgis-symbol"),
-    ] {
+    assert_eq!(notes.len(), 3);
+    assert!(notes.iter().all(|n| n["text"] != "selectable"));
+    for (property, code) in
+        [("refreshRate", "dropped.arcgis-setting"), ("vendorExtension", "dropped.arcgis-setting"), ("minScale", "dropped.arcgis-symbol")]
+    {
         assert!(notes.iter().any(|n| n["text"] == property && n["count"] == 1 && n["layer"] == "Towns" && n["loss"] == code), "{notes:?}");
     }
 }
@@ -459,6 +456,7 @@ fn arcgis_review_colour_models_preserve_alpha() {
         ("CIMHSVColor", json!([210, 50, 80, 50]), Rgba::new(102, 153, 204, 128)),
         ("CIMHSVColor", json!([360, 100, 100, 0]), Rgba::new(255, 0, 0, 0)),
         ("CIMCMYKColor", json!([0, 50, 100, 20, 40]), Rgba::new(204, 102, 0, 102)),
+        ("CIMLABColor", json!([50, 0, 0, 50]), Rgba::new(119, 119, 119, 128)),
         ("CIMGrayColor", json!([167, 80]), Rgba::new(167, 167, 167, 204)),
         ("CIMRGBColor", json!([5, 15, 25]), Rgba::rgb(5, 15, 25)),
     ] {
@@ -854,4 +852,96 @@ fn arcgis_labels_only_the_maps_engine_controls_placement() {
         assert_eq!(s.map().layer_by_name("Towns").unwrap().labels.default.placement, expected);
         assert_eq!(out["notes"], json!([]));
     }
+}
+
+#[test]
+fn arcgis_fields_alias_hidden_and_format() {
+    let f = Folder::new("fields");
+    let mut s = Session::new(Project::default());
+    let mut l = layer();
+    l["featureTable"]["fieldDescriptions"] =
+        json!([{"type":"CIMFieldDescription","fieldName":"name","alias":"Place","visible":true},{"fieldName":"n","alias":"n"}]);
+    let out = s.run(ID, &f.params(l.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    let d = &s.map().layer_by_name("Towns").unwrap().dataset;
+    assert_eq!(d.fields[d.field_index("name").unwrap()].alias.as_deref(), Some("Place"));
+    l["featureTable"]["fieldDescriptions"] =
+        json!([{"fieldName":"n","visible":false,"numberFormat":{"type":"CIMNumericFormat"}},{"fieldName":"name","visible":false}]);
+    let out = s.run(ID, &f.params(l)).unwrap();
+    let notes = out["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2, "{out}");
+    assert!(notes.iter().all(|n| n["layer"] == "Towns" && n["loss"] == "dropped.arcgis-setting"));
+    assert!(notes.iter().any(|n| n["text"] == "hidden field" && n["count"] == 2));
+}
+
+#[test]
+fn arcgis_unused_settings_and_omitted_layers() {
+    let f = Folder::new("omissions");
+    let mut l = layer();
+    l["scaleSymbols"] = json!(true);
+    l["selectable"] = json!(false);
+    l["featureTable"]["studyAreaSpatialRel"] = json!("Intersects");
+    let doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Site","timeDisplay":{"type":"CIMMapTimeDisplay","timeStep":1},"spatialReference":{"wkid":4326,"WKT":"WGS84","XOrigin":-180,"XYTolerance":0.01,"HighPrecision":true},"layers":["CIMPATH=map/towns.json","base","anno"]},"layerDefinitions":[l,{"type":"CIMTiledServiceLayer","name":"Base","uRI":"base"},{"type":"CIMAnnotationLayer","name":"Street names","uRI":"anno"}]});
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &json!({"dir":f.0,"text":doc.to_string()})).unwrap();
+    let notes = out["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2, "{out}");
+    for name in ["Base", "Street names"] {
+        assert!(notes.iter().any(|n| n["layer"] == name && n["loss"] == "dropped.arcgis-layer"));
+    }
+}
+
+#[test]
+fn arcgis_lab_gamut_clipping_is_counted() {
+    let f = Folder::new("lab");
+    let mut l = layer();
+    let mut m = symbol();
+    m["symbol"]["symbolLayers"][0]["markerGraphics"][0]["symbol"]["symbolLayers"][0]["color"] =
+        json!({"type":"CIMLABColor","values":[60,120,120,100]});
+    l["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":m});
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(l)).unwrap();
+    assert_eq!(out["notes"][0]["loss"], "approximated.arcgis-symbol");
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().renderer.base_symbol().fill, Rgba::rgb(255, 0, 0));
+}
+
+#[test]
+fn arcgis_disabled_labels_retain_classes_and_report_failed_rules() {
+    let f = Folder::new("disabled");
+    let mut l = layer();
+    l["labelVisibility"] = json!(false);
+    l["labelClasses"] = json!([{"type":"CIMLabelClass","name":"Main","visibility":true,"expression":"$feature.name","newSetting":42,
+ "maplexLabelPlacementProperties":{"type":"CIMMaplexLabelPlacementProperties","pointPlacementMethod":"NorthOfPoint"}},
+ {"type":"CIMLabelClass","name":"Other","visibility":true,"expression":"[n]"}]);
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(l.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    let labels = &s.map().layer_by_name("Towns").unwrap().labels;
+    assert!(!labels.enabled);
+    assert_eq!(labels.default.field, "n");
+    assert_eq!(labels.classes[0].field, "name");
+    assert_eq!(labels.classes[0].placement, rustgis_map::symbology::LabelPlacement::Above);
+    l["labelClasses"][1]["expression"] = json!("Bad()");
+    l["labelClasses"][1]["whereClause"] = json!("Unsupported()");
+    let out = s.run(ID, &f.params(l)).unwrap();
+    let notes = out["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2, "{out}");
+    assert!(notes.iter().all(|n| n["loss"] == "dropped.arcgis-expression"));
+}
+
+#[test]
+fn arcgis_maplex_defaults_and_active_rotation() {
+    let f = Folder::new("defaults");
+    let mut l = layer();
+    l["labelVisibility"] = json!(true);
+    l["labelClasses"] = json!([{"type":"CIMLabelClass","name":"Main","visibility":true,"expression":"[name]",
+ "maplexLabelPlacementProperties":{"type":"CIMMaplexLabelPlacementProperties","rotationProperties":{"type":"CIMMaplexRotationProperties","enable":false},
+ "strategyPriorities":{"type":"CIMMaplexStrategyPriorities","stacking":1,"overrun":2,"fontCompression":3,"fontReduction":4,"abbreviation":5},
+ "offsetAlongLineProperties":{"type":"CIMMaplexOffsetAlongLineProperties","placementMethod":"BestPositionAlongLine","distance":0,"tolerance":0}}}]);
+    let mut s = Session::new(Project::default());
+    let out = s.run(ID, &f.params(l.clone())).unwrap();
+    assert_eq!(out["notes"], json!([]));
+    l["labelClasses"][0]["maplexLabelPlacementProperties"]["rotationProperties"]["enable"] = json!(true);
+    let out = s.run(ID, &f.params(l)).unwrap();
+    assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-setting");
 }

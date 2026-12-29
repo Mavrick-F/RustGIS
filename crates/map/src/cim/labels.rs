@@ -145,6 +145,7 @@ impl Placements {
             GeometryType::None => return,
         };
         let labels = &mut layer.labels;
+        let enabled = labels.enabled;
         let classes = labels.classes.iter_mut().chain(std::iter::once(&mut labels.default));
         for (class, choices) in classes.zip(methods) {
             match choices.get(slot) {
@@ -152,9 +153,11 @@ impl Placements {
                 Some(Method::Around) => {
                     class.placement = LabelPlacement::AboveRight;
                     class.other_positions = true;
-                    report.lost(&layer.name, NoteKind::Approximated, APPROX, key);
+                    if enabled {
+                        report.lost(&layer.name, NoteKind::Approximated, APPROX, key);
+                    }
                 }
-                Some(Method::Unsupported) => report.lost(&layer.name, NoteKind::Skipped, DROP, key),
+                Some(Method::Unsupported) if enabled => report.lost(&layer.name, NoteKind::Skipped, DROP, key),
                 _ => {}
             }
         }
@@ -272,11 +275,9 @@ fn rule(v: Item<'_>, class: &mut LabelClass, c: &mut Coverage<'_>) -> Result<[Me
 }
 
 pub(super) fn read(layer: Item<'_>, id: &str, c: &mut Coverage<'_>) -> Result<Option<Labeling>, String> {
-    // An explicit switch off leaves even the saved class expressions
-    // inactive. A layer file without this flag may still carry classes.
-    if !layer.get("labelVisibility").enabled() {
-        return Ok(None);
-    }
+    // Retain the rules for later use, including the geometry-dependent
+    // placements. An unread rule still matters when labelling is off.
+    let inactive = !layer.get("labelVisibility").enabled();
     let list = layer.list("labelClasses");
     if list.is_empty() {
         if layer.get("labelVisibility").is_true() || layer.get("labelClasses").present() && !layer.get("labelClasses").array() {
@@ -314,10 +315,24 @@ pub(super) fn read(layer: Item<'_>, id: &str, c: &mut Coverage<'_>) -> Result<Op
                 }
             }
         }
-        if class.name != original {
+        if !inactive && class.name != original {
             c.lost(APPROX, "class name");
         }
-        methods.push(rule(v, &mut class, c)?);
+        if inactive {
+            let mut quiet = crate::qgis::Report::default();
+            std::mem::swap(c.report, &mut quiet);
+            let result = rule(v, &mut class, c);
+            std::mem::swap(c.report, &mut quiet);
+            for note in quiet.notes.iter().filter(|n| n.loss == Some(EXPR)) {
+                for _ in 0..note.count {
+                    check()?;
+                    c.lost(EXPR, &note.text);
+                }
+            }
+            methods.push(result?);
+        } else {
+            methods.push(rule(v, &mut class, c)?);
+        }
         classes.push(class);
     }
     c.placements.methods.insert(id.to_owned(), methods);

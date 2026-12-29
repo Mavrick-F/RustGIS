@@ -440,6 +440,8 @@ impl Report {
 /// the style doesn't set it, so applying it leaves the layer's own.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Style {
+    /// Import-only display names, resolved against the opened dataset.
+    pub field_aliases: Vec<(String, String)>,
     pub renderer: Option<Renderer>,
     /// A line layer's stacked strokes (a single-symbol line with more than one line, or an
     /// offset one).

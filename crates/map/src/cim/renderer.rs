@@ -28,6 +28,24 @@ fn visible_symbol(s: Symbol, visible: bool, c: &mut Coverage<'_>) -> Symbol {
     Symbol { fill: hidden(s.fill), stroke: hidden(s.stroke), ..s }
 }
 
+// CIE 1976 L*a*b* inverse (ISO/CIE 11664-4), Bradford D50 to D65
+// and IEC 61966-2-1 sRGB transfer. Assume ICC PCS D50 for untagged
+// Lab, consistent with the ICC colour spaces in CIM libraries. Matrix
+// combines adaptation and XYZ to linear sRGB (CSS Color 4, conversion).
+fn lab(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let inverse = |t: f64| if t > 6. / 29. { t.powi(3) } else { 3. * (6. / 29.) * (6. / 29.) * (t - 4. / 29.) };
+    let fy = (l + 16.) / 116.;
+    let x = 0.96422 * inverse(fy + a / 500.);
+    let y = inverse(fy);
+    let z = 0.82521 * inverse(fy - b / 200.);
+    [
+        3.1338561 * x - 1.6168667 * y - 0.4906146 * z,
+        -0.9787684 * x + 1.9161415 * y + 0.0334540 * z,
+        0.0719453 * x - 0.2289914 * y + 1.4052427 * z,
+    ]
+    .map(|u| 255. * if u <= 0.0031308 { 12.92 * u } else { 1.055 * u.powf(1. / 2.4) - 0.055 })
+}
+
 // CIM v2/v3 Color.values uses byte grey/RGB, degrees for hue and percentages
 // for saturation, value, ink and opacity. HSV is the hexcone in A. R. Smith,
 // "Color Gamut Transform Pairs" (SIGGRAPH 1978). For unprofiled CMYK use
@@ -46,6 +64,14 @@ pub(super) fn colour(v: Item<'_>, c: &mut Coverage<'_>) -> Rgba {
     };
     let (rgb, channels) = match v.kind() {
         "CIMRGBColor" | "Color" | "" => ([read(0, 255., 96.), read(1, 255., 96.), read(2, 255., 96.)], 3),
+        "CIMLABColor" => {
+            let channel = |i: usize| values.get(i).and_then(|v| v.num());
+            let (Some(a), Some(b)) = (channel(1), channel(2)) else {
+                c.lost(APPROX, "color");
+                return Rgba::rgb(96, 96, 96);
+            };
+            (lab(read(0, 100., 50.), a, b), 3)
+        }
         "CIMGrayColor" => ([read(0, 255., 96.); 3], 1),
         "CIMCMYKColor" => {
             let light = 1. - read(3, 100., 0.) / 100.;
@@ -74,7 +100,7 @@ pub(super) fn colour(v: Item<'_>, c: &mut Coverage<'_>) -> Rgba {
         }
     };
     let alpha = if values.len() > channels { read(channels, 100., 100.) } else { 100. };
-    if changed || values.len() > channels + 1 {
+    if changed || rgb.iter().any(|x| !(-0.0001..=255.0001).contains(x)) || values.len() > channels + 1 {
         c.lost(APPROX, "color");
     }
     c.rest(v, &["values"]);
@@ -97,8 +123,9 @@ struct Stack {
     fills: Vec<FillLayer>,
 }
 
-// CIM v2/v3 CIMSymbols and CIMGeometricEffects. Offsets point to
-// the left of an oriented line in CIM and to the right in RustGIS.
+// Sign follows the candidate stroke reader (f8f21f8f7, cim/symbol.rs):
+// assume positive CIM offsets are left, versus right in RustGIS. The
+// published CIM property table does not specify the side.
 fn offset(effect: Item<'_>, c: &mut Coverage<'_>) -> f64 {
     let amount = effect.get("offset");
     let Some(n) = amount.num() else {
