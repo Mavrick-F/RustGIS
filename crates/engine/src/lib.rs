@@ -6393,6 +6393,7 @@ impl Session {
         }
     }
 
+    /// Project snapshots held by Undo, Redo and retained checkpoints.
     fn history_projects(&self) -> impl Iterator<Item = &Project> {
         let kept = self.undo_memory.checkpoints.iter().map(|c| &c.project);
         self.undo.iter().chain(&self.redo).map(|step| &step.0).chain(kept)

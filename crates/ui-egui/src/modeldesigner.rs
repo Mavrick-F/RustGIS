@@ -12,9 +12,7 @@ use std::collections::HashMap;
 
 mod bindings;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn selected_layer(app: &RustGisApp, name: &str) -> Option<(u64, u64)> {
-    bindings::selected_layer(&app.session, name)
-}
+pub(crate) use bindings::selected_layer;
 use bindings::{Bindings, NodeBindings};
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -417,7 +415,7 @@ fn load_saved(app: &mut RustGisApp, name: &str) -> Result<(), String> {
     let imported = !app.session.item_trusted("model", &m.name);
     let n = m.name.clone();
     app.mb.load(&n, Some(n.clone()), graph, imported);
-    app.mb.bindings.opened(app.session.project.model_revision(&n), m.graph.is_none().then_some(&app.mb.graph));
+    app.mb.bindings.opened(app.session.project.model_revision(&n), m);
     follow_layer_renames(app);
     Ok(())
 }
@@ -3567,6 +3565,23 @@ mod tests {
         assert!(save(&mut app), "{:?}", app.mb.log);
         let saved = app.session.project.models.last().unwrap().graph.as_ref().unwrap();
         assert_eq!(saved.nodes[i].layer.as_deref(), Some("Countries"));
+    }
+
+    #[test]
+    fn undo_to_opened_steps_does_not_reinterpret_a_renamed_layer_as_a_file() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.rename", json!({"layer": "Cities", "name": "cities.geojson"})).unwrap();
+        app.run("model.new", json!({"name": "Old", "steps": [{"tool": "merge", "params": {"inputs": "cities.geojson"}}]})).unwrap();
+        open(&mut app, Some("Old")).unwrap();
+        assert_eq!(bindings::input_choices(&app.mb.graph).next().unwrap().1, Some("cities.geojson"));
+        app.run("layer.rename", json!({"layer": "cities.geojson", "name": "Towns"})).unwrap();
+        assert!(save(&mut app));
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        assert!(app.session.project.models.last().unwrap().graph.is_none());
+        assert!(app.session.map().layer_by_name("Towns").is_some());
+        assert!(save(&mut app), "{:?}", app.mb.log);
+        let saved = app.session.project.models.last().unwrap().graph.as_ref().unwrap();
+        assert_eq!(bindings::input_choices(saved).next().unwrap().1, Some("Towns"));
     }
 
     #[test]

@@ -68,16 +68,16 @@ type InputChoices = Vec<(String, Option<String>)>;
 // an earlier choice from a later, independent branch of project history.
 enum InputRevision {
     Current,
-    // Steps have no stored graph. Capture the conversion before a later
-    // graph save and rename can change the canvas baseline.
-    OpenedSteps(InputChoices),
+    // Layer renames never rewrite steps. The revision identifies the original
+    // steps even when a file-like layer name would convert differently today.
+    OpenedSteps,
     Earlier(Vec<InputChoices>),
 }
 
 impl InputRevision {
     fn accepts(&self, graph: &ModelGraph) -> bool {
         match self {
-            Self::Current | Self::OpenedSteps(_) => true,
+            Self::Current | Self::OpenedSteps => true,
             Self::Earlier(choices) => {
                 choices.iter().any(|inputs| input_choices(graph).eq(inputs.iter().map(|(id, name)| (id.as_str(), name.as_deref()))))
             }
@@ -102,8 +102,8 @@ pub(super) struct Bindings {
 }
 
 impl Bindings {
-    pub(super) fn opened(&mut self, revision: u64, converted_steps: Option<&ModelGraph>) {
-        let inputs = converted_steps.map_or(InputRevision::Current, |graph| InputRevision::OpenedSteps(snapshot(graph)));
+    pub(super) fn opened(&mut self, revision: u64, model: &rustgis_engine::project::Model) {
+        let inputs = if model.graph.is_some() { InputRevision::Current } else { InputRevision::OpenedSteps };
         self.saved_revisions.insert(revision, inputs);
     }
 
@@ -130,11 +130,7 @@ impl Bindings {
                     }
                     Some(_) => {
                         if let Some(existing) = revisions.remove(&id) {
-                            let prior = match existing {
-                                InputRevision::OpenedSteps(inputs) => InputRevision::Earlier(vec![inputs]),
-                                earlier => earlier,
-                            };
-                            retained.insert(id, prior);
+                            retained.insert(id, existing);
                         }
                     }
                     None => {}
@@ -142,13 +138,13 @@ impl Bindings {
             }
             *revisions = retained;
         }
-        self.opened(session.project.model_revision(saved), None);
+        revisions.insert(session.project.model_revision(saved), InputRevision::Current);
     }
 
     pub(super) fn check_save(&self, session: &Session, saved: Option<&str>, canvas: &ModelGraph) -> Result<(), String> {
         let Some(saved) = saved else { return Ok(()) };
         let revision = self.saved_revisions.get(&session.project.model_revision(saved));
-        if matches!(revision, Some(InputRevision::Current | InputRevision::OpenedSteps(_))) {
+        if matches!(revision, Some(InputRevision::Current | InputRevision::OpenedSteps)) {
             return Ok(());
         }
         let Some(model) = session.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(saved)) else { return Ok(()) };
@@ -169,6 +165,15 @@ pub(super) struct Canvas<'a> {
     pub saved_as: Option<&'a str>,
     pub undo: &'a mut [CanvasEdit],
     pub redo: &'a mut [CanvasEdit],
+}
+
+/// Layer changes observed between two snapshots, shared by the canvas and its history.
+struct LayerChanges<'a> {
+    affected_names: HashSet<String>,
+    changes: HashMap<String, &'a String>,
+    vanished: HashSet<String>,
+    missing: &'a HashMap<String, Option<u64>>,
+    moved: HashMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -302,7 +307,8 @@ impl Bindings {
                 affected_names.insert(old.clone());
                 affected_names.extend(names.iter().map(|name| name.to_ascii_lowercase()));
             }
-            let (changed, retained) = self.apply_input_renames(&mut mb, current, &affected_names, &changes, &vanished, &missing, &moved);
+            let observed = LayerChanges { affected_names, changes, vanished, missing: &missing, moved };
+            let (changed, retained) = self.apply_input_renames(&mut mb, current, observed);
             result.changed = changed;
             ambiguous.extend(retained);
             if !ambiguous.is_empty() {
@@ -355,12 +361,9 @@ impl Bindings {
         &mut self,
         mb: &mut Canvas<'_>,
         current: Option<&ModelGraph>,
-        affected_names: &HashSet<String>,
-        changes: &HashMap<String, &String>,
-        vanished: &HashSet<String>,
-        missing: &HashMap<String, Option<u64>>,
-        moved: &HashMap<String, u64>,
+        observed: LayerChanges<'_>,
     ) -> (bool, HashSet<String>) {
+        let LayerChanges { affected_names, changes, vanished, missing, moved } = observed;
         let mut confirmed = HashMap::new();
         if let Some(current) = current {
             // Only changes in the stored graph advance the clean baseline. A
