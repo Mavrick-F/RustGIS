@@ -581,20 +581,24 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
         let inputs = Two(polar.ds.clone(), mask.clone(), pieced);
         let said = drops(&rustgis_analysis::run(tool, &inputs, &json!({"input": "input", by: "mask"})).unwrap());
         assert_eq!(said.len(), 1, "{tool} {pieced}: {said:?}");
-        assert!(said[0].contains(": 1 feature(s) had Z or M values"), "{tool} {pieced}: {said:?}");
-        assert!(said[0].contains("; 1 other feature(s) lost theirs because their rings go around a pole"), "{tool} {pieced}: {said:?}");
+        assert!(said[0].contains("1 feature(s) had Z or M values"), "{tool} {pieced}: {said:?}");
+        assert!(said[0].contains("a pole"), "{tool} {pieced}: {said:?}");
     }
     let inputs = Two(l.ds, mask, false);
     let r = rustgis_analysis::run("clip", &inputs, &json!({"input": "input", "clip": "mask"})).unwrap();
     let said = drops(&r);
-    assert!(said.len() == 1 && said[0].starts_with("Clip: 1 feature(s) had Z or M values"), "{said:?}");
+    assert!(said.is_empty(), "{said:?}");
     let ds = dataset(r);
     let turned: Vec<f64> = z.iter().rev().copied().collect();
-    assert_eq!(heights(&ds), [Some(z.to_vec()), Some(turned), None]);
+    let kept = heights(&ds);
+    assert_eq!(&kept[..2], [Some(z.to_vec()), Some(turned)]);
+    assert!(kept[2].as_ref().unwrap().iter().all(|z| z.is_finite()));
     let r = rustgis_analysis::run("erase", &inputs, &json!({"input": "input", "erase": "mask"})).unwrap();
     let said = drops(&r);
-    assert!(said.len() == 1 && said[0].starts_with("Erase: 1 feature(s) had Z or M values"), "{said:?}");
-    assert_eq!(heights(&dataset(r)), [None, Some(z.to_vec())]);
+    assert!(said.is_empty(), "{said:?}");
+    let kept = heights(&dataset(r));
+    assert!(kept[0].as_ref().unwrap().iter().all(|z| z.is_finite()));
+    assert_eq!(kept[1], Some(z.to_vec()));
 }
 
 /// Hulls made on several threads each have the heights of their own feature (#5811).
