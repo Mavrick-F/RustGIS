@@ -201,7 +201,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, an ArcGIS layer or CSV and workbook WKT columns, and the heights of GeoJSON and TopoJSON, are kept so far (not those of a SQL Server table's curves, or its geographies larger than a hemisphere). To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT, or GeoJSON or GeoParquet 1.1 for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, an ArcGIS layer, a CSV or workbook WKT column or a source read through GDAL or DuckDB, and the heights of GeoJSON and TopoJSON, are kept so far (not those of a SQL Server table's curves, or its geographies larger than a hemisphere, nor the measures and some heights of layers with curves read through GDAL). To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT, or GeoJSON or GeoParquet 1.1 for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -526,6 +526,18 @@ loss_codes! {
         Dropped,
         "Tiles of a raster-dem source drawn by a plain raster layer (not hillshade or color relief) couldn't be read (a server error, a timeout or a tile that isn't a picture), so their parts of the layer's picture were left out.",
         "Check the raster-dem source's tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
+    ),
+    DroppedPmtilesMetadata => (
+        "dropped.pmtiles-metadata",
+        Dropped,
+        "An offline PMTiles extract leaves out the original download addresses and whole-archive statistics when present. They would describe the wrong tiles.",
+        "Refer to the source archive for its addresses and statistics. The extract has its own bounds, centre and zoom range."
+    ),
+    DroppedPmtilesZooms => (
+        "dropped.pmtiles-zooms",
+        Dropped,
+        "An offline PMTiles extract skips requested zoom levels outside the source archive's zoom range.",
+        "Choose zoom levels within the source range, or use an archive that includes the missing levels."
     ),
     DroppedElevationTiles => (
         "dropped.elevation-tiles",
@@ -1286,10 +1298,15 @@ pub enum Counted {
     OtherGeometryType,
     /// Rows without a geometry, left out.
     RowsWithoutGeometry,
-    /// Features whose Z or M values were dropped.
-    ZmDropped,
     /// Features with an infinite Z or M value, read as missing.
     InfiniteZm,
+    /// Features with curves, whose Z or M values GDAL loses as it makes them straight.
+    CurveZm,
+    /// Lines and polygons that may have been such, where a field hides the types of the shapes.
+    HiddenCurveZm,
+    /// Features with Z or M values read in x and y only, as GDAL makes the curves of a collection among
+    /// them straight only so.
+    CollectionZm,
     /// Rows that couldn't be read while checking a replacement.
     UnreadableRows,
     /// A layer with no declared coordinate system, left unprojected: its count is 1.
@@ -1331,14 +1348,26 @@ impl Tally {
                 Some(_) => format!("{n} rows without a geometry were left out"),
                 None => format!("{n} rows without a geometry may have been left out"),
             },
-            (Counted::ZmDropped, Finder::Gdal) => match self.count {
-                Some(_) => format!("{n} source feature(s) had Z or M coordinates; conversion keeps only XY coordinates"),
-                None => format!("{n} source feature(s) may have had Z or M coordinates dropped; conversion keeps only XY coordinates"),
-            },
-            (Counted::ZmDropped, _) => crate::zm_note(self.count),
             (Counted::InfiniteZm, _) => {
                 let features = if self.count == Some(1) { "feature" } else { "features" };
                 format!("{n} {features} had infinite Z or M values (heights or measures), which are read as missing")
+            }
+            (Counted::CurveZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                format!("{n} {features} with curves lost Z or M values (heights or measures) as the curves were made straight")
+            }
+            (Counted::HiddenCurveZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                format!(
+                    "{n} {features} lost Z or M values (heights or measures): a field named OGR_GEOMETRY hides which shapes had curves, whose values can't be trusted"
+                )
+            }
+            (Counted::CollectionZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                let lost = if self.count.is_some() { "lost" } else { "may have lost" };
+                format!(
+                    "{n} {features} {lost} Z or M values (heights or measures), because a collection with curves in the layer is converted in x and y only"
+                )
             }
             (Counted::UnreadableRows, _) => format!("{n} rows could not be read while checking the replacement"),
             // Said of each layer that has none, so with no count.
