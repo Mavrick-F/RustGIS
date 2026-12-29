@@ -168,7 +168,7 @@ Z (height) or M (measure) values were not kept.
 
 Overlay tools also report a new vertex where its source edges cannot supply a value, and a position where coincident source vertices with different values become one.
 
-Repair Geometry and Check Geometry report features whose unusable geometry was left out. Bend Lines counts new arc vertices without source values. Vector to PMTiles counts the features whose heights or measures its tile geometry cannot carry.
+Repair Geometry and Check Geometry report features whose unusable geometry was left out. Repair Geometry also counts valued vertices in unusable line parts or polygon rings it discards. Bend Lines counts new arc vertices without source values. Vector to PMTiles counts the features whose heights or measures its tile geometry cannot carry.
 
 **What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, an ArcGIS layer or CSV and workbook WKT columns, and the heights of GeoJSON and TopoJSON, are kept so far (not those of a SQL Server table's curves, or its geographies larger than a hemisphere). To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT, or GeoJSON or GeoParquet 1.1 for heights alone.
 

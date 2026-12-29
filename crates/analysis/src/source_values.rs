@@ -396,6 +396,41 @@ fn overlay_tolerance(domain: Extent) -> f64 {
     })
 }
 
+/// A whole replacement line can reverse a part without losing its repeated vertex positions.
+fn replacement_line_order(own: &Geometry, made: &Geometry, tool: &str) -> Result<Option<Vec<usize>>, String> {
+    let (Geometry::Line(own), Geometry::Line(made)) = (own, made) else { return Ok(None) };
+    if own.len() != made.len() || own == made {
+        return Ok(None);
+    }
+    let mut positions = Vec::new();
+    for (source, output) in own.iter().zip(made) {
+        crate::control::check()?;
+        if source.len() != output.len() {
+            return Ok(None);
+        }
+        let (mut same, mut reversed) = (true, true);
+        for (i, ((out, before), after)) in output.iter().zip(source).zip(source.iter().rev()).enumerate() {
+            if i.is_multiple_of(4096) {
+                crate::control::check()?;
+            }
+            same &= out == before;
+            reversed &= out == after;
+            if !same && !reversed {
+                return Ok(None);
+            }
+        }
+        let start = positions.len();
+        let range = start..start + source.len();
+        positions.try_reserve(source.len()).map_err(|e| heights::no_memory(tool, &e))?;
+        if same {
+            positions.extend(range);
+        } else {
+            positions.extend(range.rev());
+        }
+    }
+    Ok(Some(positions))
+}
+
 #[derive(Default)]
 struct RestoreWindow<'a> {
     extent: Option<Extent>,
@@ -417,6 +452,7 @@ pub(crate) struct Notices {
     incompatible: usize,
     removed_features: usize,
     removed_line_vertices: usize,
+    removed_polygon_vertices: usize,
 }
 
 impl Notices {
@@ -430,6 +466,10 @@ impl Notices {
 
     pub(crate) fn removed_line_vertices(&mut self, n: usize) {
         self.removed_line_vertices += n;
+    }
+
+    pub(crate) fn removed_polygon_vertices(&mut self, n: usize) {
+        self.removed_polygon_vertices += n;
     }
 
     pub(crate) fn removed_features(&mut self, n: usize) {
@@ -468,8 +508,17 @@ impl Notices {
         let removed_line_vertices = (self.removed_line_vertices > 0).then(|| {
             format!("{} source vertex position(s) lost a height or measure with discarded line parts", self.removed_line_vertices)
         });
-        let text =
-            missing.into_iter().chain(coincident).chain(incompatible).chain(removed).chain(removed_line_vertices).collect::<Vec<_>>();
+        let removed_polygon_vertices = (self.removed_polygon_vertices > 0).then(|| {
+            format!("{} source vertex position(s) lost a height or measure with discarded polygon rings", self.removed_polygon_vertices)
+        });
+        let text = missing
+            .into_iter()
+            .chain(coincident)
+            .chain(incompatible)
+            .chain(removed)
+            .chain(removed_line_vertices)
+            .chain(removed_polygon_vertices)
+            .collect::<Vec<_>>();
         (!text.is_empty()).then(|| LossMessage { code: LossCode::DroppedZm, text: format!("{tool}: {}", text.join("; ")) })
     }
 
@@ -545,6 +594,11 @@ impl Notices {
         explicit: Option<&Zm>,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
+        let previous = if let Some(order) = replacement_line_order(&previous.0, made, tool)? {
+            (Cow::Borrowed(made), Cow::Owned(heights::picked(&previous.1, &order, tool)?))
+        } else {
+            previous
+        };
         self.restore_shapes_in(
             made,
             std::iter::once(Some(previous)),

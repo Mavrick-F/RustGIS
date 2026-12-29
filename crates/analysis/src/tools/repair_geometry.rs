@@ -98,6 +98,49 @@ fn repaired_line_values(
     taken.zm(TOOL).map(Some)
 }
 
+/// Counts valued positions in rings that the polygon cleanup necessarily discards.
+fn discarded_polygon_values(source: &Geometry, zm: &Zm) -> Result<usize, String> {
+    let Geometry::Polygon(parts) = source else { return Ok(0) };
+    let mut offset = 0;
+    let mut removed = 0;
+    let lists = [zm.z(), zm.m()];
+    for part in parts {
+        let mut exterior_gone = false;
+        for (r, ring) in part.iter().enumerate() {
+            crate::control::check()?;
+            let mut seen = [None; 2];
+            let mut degenerate = true;
+            if !exterior_gone {
+                for (i, &at) in ring.iter().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        crate::control::check()?;
+                    }
+                    if !seen.contains(&Some(at)) {
+                        if let Some(place) = seen.iter_mut().find(|c| c.is_none()) {
+                            *place = Some(at);
+                        } else {
+                            degenerate = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            exterior_gone |= r == 0 && degenerate;
+            if degenerate {
+                for i in 0..ring.len() {
+                    if i.is_multiple_of(4096) {
+                        crate::control::check()?;
+                    }
+                    let valued = lists.iter().flatten().any(|v| v.get(offset + i).is_some_and(|v| v.is_finite()));
+                    removed += usize::from(valued);
+                }
+            }
+            offset += ring.len();
+        }
+    }
+    Ok(removed)
+}
+
 /// Writes every processed feature with its id, attributes and a text field of what was repaired:
 /// valid ones as stored, repaired ones with their new geometry, those that can't be repaired
 /// without geometry, and those left as they were (too complex, or the repair failed) as stored.
@@ -152,7 +195,10 @@ enum Written {
     Same,
     /// None: it can't be repaired.
     Without,
-    Repaired(Geometry),
+    Repaired {
+        geometry: Geometry,
+        discarded_rings: bool,
+    },
 }
 
 /// A processed feature, before it is copied to the output.
@@ -263,7 +309,10 @@ fn run_with_room(
                 tally.even_odd += usize::from(rebuilt_even_odd(&r, rule));
                 tally.duplicates += r.duplicates;
                 tally.duplicate_features += usize::from(r.duplicates > 0);
-                (joined(&repaired_names(&r, rule), ", ").map_err(no_memory)?, Written::Repaired(r.geometry))
+                (
+                    joined(&repaired_names(&r, rule), ", ").map_err(no_memory)?,
+                    Written::Repaired { geometry: r.geometry, discarded_rings: r.dropped > 0 },
+                )
             }
             Outcome::Gone(why) => {
                 if let Some(n) = Gone::ALL.iter().position(|g| *g == why).and_then(|k| tally.gone.get_mut(k)) {
@@ -306,10 +355,10 @@ fn run_with_room(
                 let geometry = match &item.geometry {
                     Written::Same => f.geometry(),
                     Written::Without => None,
-                    Written::Repaired(g) => Some(std::borrow::Cow::Borrowed(g)),
+                    Written::Repaired { geometry, .. } => Some(std::borrow::Cow::Borrowed(geometry)),
                 };
                 let zm = match &item.geometry {
-                    Written::Same | Written::Repaired(_) => {
+                    Written::Same | Written::Repaired { .. } => {
                         crate::heights::bytes(f.zm().as_deref(), geometry.as_ref().map_or(0, |g| g.coord_count()))
                     }
                     Written::Without => 0,
@@ -350,12 +399,17 @@ fn run_with_room(
                 zm_removed += usize::from(f.zm().is_some());
                 None
             }
-            Written::Repaired(g) => {
+            Written::Repaired { geometry: g, discarded_rings } => {
                 let zm = if let Some(values) = f.zm() {
                     let source = f.geometry().ok_or_else(|| crate::heights::misplaced(TOOL))?;
                     match repaired_line_values(&source, &g, &values, &mut heights)? {
                         Some(zm) => Some(zm),
-                        None => heights.restore_in(&g, std::iter::once(f), source.extent(), std::convert::identity, TOOL)?,
+                        None => {
+                            if discarded_rings {
+                                heights.removed_polygon_vertices(discarded_polygon_values(&source, &values)?);
+                            }
+                            heights.restore_in(&g, std::iter::once(f), source.extent(), std::convert::identity, TOOL)?
+                        }
                     }
                 } else {
                     None

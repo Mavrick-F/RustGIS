@@ -14866,6 +14866,35 @@ mod tests {
     }
 
     #[test]
+    fn repair_counts_ordinates_lost_with_a_degenerate_polygon_ring() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+        let exterior = vec![c(0.0, 0.0), c(4.0, 0.0), c(4.0, 4.0), c(0.0, 4.0), c(0.0, 0.0)];
+        for discarded in [9.0, f64::NAN] {
+            let geometry = Geometry::Polygon(vec![vec![exterior.clone(), vec![c(1.0, 1.0)]]]);
+            let values = Zm::new(Some(vec![1.0, 1.0, 1.0, 1.0, 1.0, discarded]), Some(vec![2.0, 2.0, 2.0, 2.0, 2.0, f64::NAN])).unwrap();
+            let mut input = Dataset::new("polys", GeometryType::Polygon, vec![]);
+            input.push_next_shape(Some(Shape::with_zm(geometry, values).unwrap()), vec![]);
+            let input = Map(HashMap::from([("polys".into(), input)]));
+            let result = crate::run("repairGeometry", &input, &serde_json::json!({"input":"polys"})).unwrap();
+            let losses = result.losses.iter().filter(|loss| loss.code == LossCode::DroppedZm).collect::<Vec<_>>();
+            if discarded.is_finite() {
+                assert!(
+                    matches!(&losses[..], [loss] if loss.text.contains("1 source vertex") && loss.text.contains("polygon rings")),
+                    "{losses:?}"
+                );
+            } else {
+                assert!(losses.is_empty(), "{losses:?}");
+            }
+            let Output::Layer(out) = result.output else { panic!("a vector layer") };
+            assert_eq!(out.features.geometry(0).as_deref(), Some(&Geometry::Polygon(vec![vec![exterior.clone()]])));
+            let zm = out.features.zm(0).unwrap();
+            assert_eq!(zm.z().unwrap(), [1.0; 5]);
+            assert_eq!(zm.m().unwrap(), [2.0; 5]);
+        }
+    }
+
+    #[test]
     fn trace_counts_an_ordinate_absent_from_a_valued_line() {
         use rustgis_data::loss::LossCode;
         let c = Coord::new;

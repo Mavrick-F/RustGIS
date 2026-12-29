@@ -1653,6 +1653,26 @@ mod tests {
     }
 
     #[test]
+    fn replacement_keeps_reversed_line_ordinates_in_vertex_order() {
+        use super::replacement_values;
+        use rustgis_data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm};
+
+        let (a, b, c, d, e) =
+            (Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(0.0, 1.0), Coord::new(2.0, 0.0), Coord::new(3.0, 0.0));
+        let mut input = Dataset::new("line", GeometryType::Polyline, vec![]);
+        let old = Geometry::Line(vec![vec![a, b, a, c], vec![d, e]]);
+        let values = Zm::new(Some(vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]), Some(vec![8.0, 7.0, 6.0, 5.0, 4.0, 3.0])).unwrap();
+        input.push_next_shape(Some(Shape::with_zm(old, values).unwrap()), vec![]);
+        let replacement = Geometry::Line(vec![vec![c, a, b, a], vec![d, e]]);
+        let edit = Shape::flat(replacement);
+        let (out, losses) = replacement_values(edit, input.features.row(0).unwrap()).unwrap();
+        let values = out.zm().unwrap();
+        assert_eq!(values.z().unwrap(), [40.0, 30.0, 20.0, 10.0, 50.0, 60.0]);
+        assert_eq!(values.m().unwrap(), [5.0, 6.0, 7.0, 8.0, 4.0, 3.0]);
+        assert!(losses.is_empty(), "{losses:?}");
+    }
+
+    #[test]
     fn replacement_fills_missing_supplied_slots_from_the_old_edge() {
         use super::replacement_values;
         use rustgis_data::loss::LossCode;
