@@ -5,7 +5,7 @@ use crate::heights::{self, Taken};
 use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::{Coord, Dataset, Geometry, HowMany, RowRef, Zm};
 use rustgis_geom::Extent;
-use std::{borrow::Cow, cmp::Ordering};
+use std::{borrow::Cow, cmp::Ordering, ops::Range};
 
 pub(crate) fn same_vertical(a: &Dataset, b: &Dataset) -> bool {
     let (Some(left), Some(right)) = (&a.crs_block, &b.crs_block) else { return false };
@@ -23,7 +23,7 @@ pub(crate) fn has_values(layer: &Dataset) -> bool {
     count.z != HowMany::None || count.m != HowMany::None
 }
 
-fn parts(geometry: &Geometry, mut visit: impl FnMut(&[Coord], bool) -> Result<(), String>) -> Result<(), String> {
+fn parts<E>(geometry: &Geometry, mut visit: impl FnMut(&[Coord], bool) -> Result<(), E>) -> Result<(), E> {
     match geometry {
         Geometry::Point(c) => visit(std::slice::from_ref(c), false)?,
         Geometry::MultiPoint(points) => {
@@ -88,10 +88,11 @@ struct Vertex {
     dimensions: [bool; 2],
     source: usize,
     ring: bool,
-    coincident: [bool; 2],
-    closure_loss: [bool; 2],
     end: Option<RingEnd>,
 }
+
+// Vertex records, packed tree construction and a worst-case candidate list.
+const SOURCE_VERTEX_BYTES: usize = 2 * size_of::<Vertex>() + 72;
 
 impl Vertex {
     fn extent(&self) -> Extent {
@@ -103,14 +104,90 @@ impl Vertex {
 /// A source search may omit edges that cannot reach the output, even with overlay rounding.
 /// The neighboring directions and endpoint ordinates are kept for every edge that can.
 #[derive(Clone, Copy)]
-struct Window {
+struct Window<'a> {
     extent: Option<Extent>,
     limit: usize,
+    points: Option<&'a OutputPoints>,
 }
 
-impl Window {
-    fn too_many(tool: &str) -> String {
-        format!("{tool}: source edges need too much scratch memory to restore heights and measures; work on fewer features at once")
+/// Query the narrower of the two sorted coordinate ranges. In particular, an edge along
+/// a long horizontal or vertical boundary need not scan all the points along that boundary.
+struct OutputPoints {
+    axes: [Vec<(f64, f64)>; 2],
+    radius: f64,
+}
+
+impl OutputPoints {
+    fn new(made: &Geometry, project: &impl Fn(Coord) -> Coord, radius: f64) -> Result<Self, RestoreError> {
+        let mut axes = [Vec::new(), Vec::new()];
+        for axis in &mut axes {
+            axis.try_reserve_exact(made.coord_count())?;
+        }
+        parts(made, |part, _| {
+            for (i, &c) in part.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    crate::control::check()?;
+                }
+                let at = project(c);
+                if at.is_finite() {
+                    axes[0].push((at.x, at.y));
+                    axes[1].push((at.y, at.x));
+                }
+            }
+            Ok::<_, RestoreError>(())
+        })?;
+        for axis in &mut axes {
+            axis.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        Ok(Self { axes, radius })
+    }
+
+    fn reaches(&self, at: Coord, next: Coord) -> Result<bool, RestoreError> {
+        if !at.is_finite() {
+            return Ok(false);
+        }
+        // The lookup expands the query point, while we expand the edge's box. Allow for
+        // roundoff when doing those additions in the other order.
+        let padding = self.radius + coordinate_roundoff(at).max(coordinate_roundoff(next)).max(4.0 * f64::EPSILON * self.radius);
+        let edge = Extent::from_points(at, next).padded(0.0, padding);
+        let range = |axis: &[(f64, f64)], low, high| axis.partition_point(|p| p.0 < low)..axis.partition_point(|p| p.0 <= high);
+        let x = range(&self.axes[0], edge.min_x, edge.max_x);
+        let y = range(&self.axes[1], edge.min_y, edge.max_y);
+        let (points, low, high) =
+            if x.len() <= y.len() { (self.axes[0].get(x), edge.min_y, edge.max_y) } else { (self.axes[1].get(y), edge.min_x, edge.max_x) };
+        for (i, &(_, value)) in points.into_iter().flatten().enumerate() {
+            if i.is_multiple_of(4096) && i != 0 {
+                crate::control::check()?;
+            }
+            if low <= value && value <= high {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Debug)]
+enum RestoreError {
+    Capacity,
+    Failed(String),
+}
+
+impl From<std::collections::TryReserveError> for RestoreError {
+    fn from(_: std::collections::TryReserveError) -> Self {
+        Self::Capacity
+    }
+}
+
+impl From<String> for RestoreError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<crate::control::Cancelled> for RestoreError {
+    fn from(error: crate::control::Cancelled) -> Self {
+        Self::Failed(error.into())
     }
 }
 
@@ -166,20 +243,19 @@ impl Source {
         geometry: &Geometry,
         ordinates: [Option<&[f64]>; 2],
         project: impl Fn(Coord) -> Coord,
-        tool: &str,
-        window: Window,
-    ) -> Result<(), String> {
-        if window.extent.is_none() {
+        window: Window<'_>,
+    ) -> Result<(), RestoreError> {
+        if window.extent.is_none() && window.points.is_none() {
             let count = geometry.coord_count();
             if vertices.len().saturating_add(count) > window.limit {
-                return Err(Window::too_many(tool));
+                return Err(RestoreError::Capacity);
             }
-            vertices.try_reserve(count).map_err(|e| heights::no_memory(tool, &e))?;
+            vertices.try_reserve(count)?;
         }
         let source = vertices.len();
         let mut offset = 0;
         parts(geometry, |part, ring| {
-            let result = Self::add_part(vertices, part, ring, ordinates, (source, offset), &project, (tool, window));
+            let result = Self::add_part(vertices, part, ring, ordinates, (source, offset), &project, window);
             offset += part.len();
             result
         })
@@ -192,8 +268,8 @@ impl Source {
         ordinates: [Option<&[f64]>; 2],
         (source, offset): (usize, usize),
         project: impl Fn(Coord) -> Coord,
-        (tool, window): (&str, Window),
-    ) -> Result<(), String> {
+        window: Window<'_>,
+    ) -> Result<(), RestoreError> {
         let dimensions = ordinates.map(|list| list.is_some());
         let values_at = |i| ordinates.map(|list| list.and_then(|v| v.get(offset + i)).copied().unwrap_or(f64::NAN));
         for (i, &coord) in part.iter().enumerate() {
@@ -208,114 +284,141 @@ impl Source {
             if window.extent.is_some_and(|query| !at.is_finite() || !Extent::from_points(at, edge_end.unwrap_or(at)).intersects(&query)) {
                 continue;
             }
+            if let Some(points) = window.points
+                && !points.reaches(at, edge_end.unwrap_or(at))?
+            {
+                continue;
+            }
             let values = values_at(i);
             let [_, next] = positions;
             let next_values = edge_end.and(next).map(values_at);
-            let differs = |[z, m]: [f64; 2]| {
-                let [own_z, own_m] = values;
-                let different = |a: f64, b: f64| a.is_finite() && b.is_finite() && a != b;
-                [different(own_z, z), different(own_m, m)]
-            };
-            let mut coincident = [false; 2];
-            for (neighbor, place) in positions.into_iter().zip(neighbors) {
-                if let Some(n) = neighbor
-                    && place == Some(at)
-                {
-                    for (lost, different) in coincident.iter_mut().zip(differs(values_at(n))) {
-                        *lost |= different;
-                    }
-                }
-            }
-            let closure_loss = end.map_or([false; 2], |end| {
-                let other = if end == RingEnd::Start { part.len() - 1 } else { 0 };
-                differs(values_at(other))
-            });
             if vertices.len() >= window.limit {
-                return Err(Window::too_many(tool));
+                return Err(RestoreError::Capacity);
             }
-            vertices.try_reserve(1).map_err(|e| heights::no_memory(tool, &e))?;
-            vertices.push(Vertex { at, adjacent: neighbors, values, next_values, dimensions, source, ring, coincident, closure_loss, end });
+            vertices.try_reserve(1)?;
+            vertices.push(Vertex { at, adjacent: neighbors, values, next_values, dimensions, source, ring, end });
         }
         Ok(())
     }
 
-    fn indexed(vertices: Vec<Vertex>, tool: &str) -> Result<Self, String> {
+    fn indexed(vertices: Vec<Vertex>) -> Result<Self, RestoreError> {
         let index = ExtentIndex::build(
             vertices.iter().map(|v| if v.at.is_finite() { v.extent() } else { Extent::EMPTY }),
             false,
             crate::control::check,
         )?;
         if index.cell_size().is_none() && vertices.len() > 32 {
-            return Err(format!(
-                "{tool}: not enough scratch memory to index source vertices for heights and measures; use fewer input features or split a large one"
-            ));
+            return Err(RestoreError::Capacity);
         }
         Ok(Self { vertices, index })
     }
 
-    fn locate(
-        &self,
-        at: Coord,
-        neighbors: [Option<Coord>; 2],
-        (coincident, end): (bool, Option<RingEnd>),
-        precision: Precision,
-        candidates: &mut Vec<usize>,
-    ) -> Result<Placed, String> {
-        let query = Extent::from_points(at, at).padded(0.0, precision.search_radius(at));
+    fn locate(&self, site: Site, precision: Precision, candidates: &mut Vec<usize>) -> Result<Placed, String> {
+        let query = Extent::from_points(site.at, site.at).padded(0.0, precision.search_radius(site.at));
         self.index.checked_candidates_into(&query, candidates)?;
         let mut placed = Placed::default();
-        let mut best: Option<Match> = None;
+        let mut row = RowMatches::default();
+        let mut start = 0;
         let mut source = 0;
         for (k, &id) in candidates.iter().enumerate() {
             if k.is_multiple_of(4096) {
                 crate::control::check()?;
             }
             let Some(v) = self.vertices.get(id).filter(|v| v.at.is_finite()) else { continue };
-            let d = distance(v.at, at);
-            let matched = if d <= precision.vertex_radius() {
-                let (along, reversed) = path_alignment(at, neighbors, v.at, v.adjacent, v.ring);
-                let end_matches = end.is_some_and(|end| Some(if reversed { end.reversed() } else { end }) == v.end);
-                let [z_coincides, m_coincides] = v.coincident;
-                let [z_closes, m_closes] = v.closure_loss;
-                let lost = |same, closes| (!coincident && same) || (end.is_none() && closes);
-                let coincident_loss = [lost(z_coincides, z_closes), lost(m_coincides, m_closes)];
-                Match {
-                    vertex: true,
-                    vertex_dimensions: v.dimensions,
-                    along,
-                    distance: d,
-                    values: v.values,
-                    between: false,
-                    coincident_loss,
-                    end_matches,
-                }
-            } else {
-                let ([_, Some(b)], Some([b_z, b_m])) = (v.adjacent, v.next_values) else { continue };
-                let Some((d, t)) = precision.on_edge(v.at, b, at) else { continue };
-                let [a_z, a_m] = v.values;
-                let blend = |a: f64, b: f64| if a == b { a } else { a * (1.0 - t) + b * t };
-                let (along, _) = path_alignment(at, neighbors, at, [Some(v.at), Some(b)], v.ring);
-                Match {
-                    vertex: false,
-                    vertex_dimensions: [false; 2],
-                    along,
-                    distance: d,
-                    values: [blend(a_z, b_z), blend(a_m, b_m)],
-                    between: true,
-                    coincident_loss: [false; 2],
-                    end_matches: false,
-                }
-            };
             if source != v.source {
-                placed.add(best.take());
+                placed.add(row, start..k);
+                row = RowMatches::default();
                 source = v.source;
+                start = k;
             }
-            if best.as_ref().is_none_or(|best| matched.cmp(best).is_gt()) {
-                best = Some(matched);
+            if let Some(matched) = v.match_at(site, precision) {
+                row.add(matched);
             }
         }
-        placed.add(best);
+        placed.add(row, start..candidates.len());
         Ok(placed)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    at: Coord,
+    neighbors: [Option<Coord>; 2],
+    end: Option<RingEnd>,
+}
+
+impl Vertex {
+    fn match_at(&self, site: Site, precision: Precision) -> Option<Match> {
+        if !self.at.is_finite() {
+            return None;
+        }
+        let Site { at, neighbors, end } = site;
+        let d = distance(self.at, at);
+        if d <= precision.vertex_radius() {
+            let (along, reversed) = path_alignment(at, neighbors, self.at, self.adjacent, self.ring);
+            let end_matches = end.is_some_and(|end| Some(if reversed { end.reversed() } else { end }) == self.end);
+            return Some(Match {
+                vertex: true,
+                vertex_dimensions: self.dimensions,
+                along,
+                distance: d,
+                values: self.values,
+                between: false,
+                offers_value: true,
+                roundoff: [0.0; 2],
+                end_matches,
+            });
+        }
+        let ([_, Some(b)], Some([b_z, b_m])) = (self.adjacent, self.next_values) else { return None };
+        let (d, t) = precision.on_edge(self.at, b, at)?;
+        let [a_z, a_m] = self.values;
+        let blend = |a: f64, b: f64| if a == b { a } else { a * (1.0 - t) + b * t };
+        // Subtraction, two multiplies and the final addition can each round. Both
+        // endpoint magnitudes matter even if their contributions nearly cancel.
+        let error = |a: f64, b: f64| if a == b { 0.0 } else { (4.0 * f64::EPSILON) * a.abs().max(b.abs()) };
+        let (along, _) = path_alignment(at, neighbors, at, [Some(self.at), Some(b)], self.ring);
+        Some(Match {
+            vertex: false,
+            vertex_dimensions: [false; 2],
+            along,
+            distance: d,
+            values: [blend(a_z, b_z), blend(a_m, b_m)],
+            between: true,
+            // If rounding brought the point within reach of the edge's end, that
+            // endpoint offers its own value. The near-end interpolation is the same visit.
+            offers_value: distance(b, at) > precision.vertex_radius(),
+            roundoff: [error(a_z, b_z), error(a_m, b_m)],
+            end_matches: false,
+        })
+    }
+}
+
+struct RowMatches {
+    best: Option<Match>,
+    first: [f64; 2],
+    differs: [bool; 2],
+}
+
+impl Default for RowMatches {
+    fn default() -> Self {
+        Self { best: None, first: [f64::NAN; 2], differs: [false; 2] }
+    }
+}
+
+impl RowMatches {
+    fn add(&mut self, matched: Match) {
+        for ((first, differs), value) in self.first.iter_mut().zip(&mut self.differs).zip(matched.values) {
+            if matched.offers_value && value.is_finite() {
+                if first.is_nan() {
+                    *first = value;
+                } else {
+                    *differs |= *first != value;
+                }
+            }
+        }
+        if self.best.as_ref().is_none_or(|best| matched.cmp(best).is_gt()) {
+            self.best = Some(matched);
+        }
     }
 }
 
@@ -324,37 +427,113 @@ struct Placed {
     between: [bool; 2],
     vertex_dimensions: [bool; 2],
     conflict: bool,
-    coincident_loss: [bool; 2],
+    roundoff: [f64; 2],
+    offers: [Range<usize>; 2],
 }
 
 impl Default for Placed {
     fn default() -> Self {
-        Self { values: [f64::NAN; 2], between: [false; 2], vertex_dimensions: [false; 2], conflict: false, coincident_loss: [false; 2] }
+        Self {
+            values: [f64::NAN; 2],
+            between: [false; 2],
+            vertex_dimensions: [false; 2],
+            conflict: false,
+            roundoff: [0.0; 2],
+            offers: [0..0, 0..0],
+        }
     }
 }
 
 impl Placed {
-    fn add(&mut self, found: Option<Match>) {
-        let Some(found) = found else { return };
+    fn add(&mut self, row: RowMatches, candidates: Range<usize>) {
+        let Some(found) = row.best else { return };
         for (dimension, matched) in self.vertex_dimensions.iter_mut().zip(found.vertex_dimensions) {
             *dimension |= matched;
         }
-        for (((slot, between), lost), (value, coincident_loss)) in self
-            .values
-            .iter_mut()
-            .zip(&mut self.between)
-            .zip(&mut self.coincident_loss)
-            .zip(found.values.into_iter().zip(found.coincident_loss))
+        let slots = self.values.iter_mut().zip(&mut self.between).zip(&mut self.offers).zip(&mut self.roundoff);
+        for (((((slot, between), offers), roundoff), (value, error)), differs) in
+            slots.zip(found.values.into_iter().zip(found.roundoff)).zip(row.differs)
         {
             if slot.is_nan() && value.is_finite() {
                 *slot = value;
                 *between = found.between;
-                *lost = coincident_loss;
+                *roundoff = error;
+                if differs {
+                    *offers = candidates.clone();
+                }
             } else if slot.is_finite() && value.is_finite() && *slot != value {
-                self.conflict = true;
+                let blend_vs_vertex = *between != found.between;
+                // Keep a difference of one thousandth visible even where large ordinates
+                // give the interpolation a wider floating-point error bound.
+                let allowance = (*roundoff + error).min(0.0005);
+                self.conflict |= !blend_vs_vertex || (*slot - value).abs() > allowance;
             }
         }
     }
+}
+
+/// Only competing values from the winning row are recorded. A visit elsewhere in the output
+/// can retain one of these values at the same XY, even when this visit picked a different value.
+struct Offer {
+    at: Coord,
+    axis: usize,
+    value: f64,
+    kept: bool,
+}
+
+fn place_order(a: Coord, b: Coord) -> Ordering {
+    // Signed zeros are the same location.
+    let order = |a: f64, b: f64| if a == b { Ordering::Equal } else { a.total_cmp(&b) };
+    order(a.x, b.x).then_with(|| order(a.y, b.y))
+}
+
+fn count_unkept(
+    made: &Geometry,
+    values: &Zm,
+    mut offers: Vec<Offer>,
+    project: &impl Fn(Coord) -> Coord,
+    made_point: Option<Coord>,
+) -> Result<usize, RestoreError> {
+    if offers.is_empty() {
+        return Ok(0);
+    }
+    let order = |a: &Offer, b: &Offer| {
+        place_order(a.at, b.at)
+            .then_with(|| a.axis.cmp(&b.axis))
+            .then_with(|| if a.value == b.value { Ordering::Equal } else { a.value.total_cmp(&b.value) })
+    };
+    offers.sort_unstable_by(order);
+    offers.dedup_by(|a, b| order(a, b).is_eq());
+    let mut ordinal = 0;
+    parts(made, |part, _| {
+        for (i, &c) in part.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                crate::control::check()?;
+            }
+            let at = made_point.unwrap_or_else(|| project(c));
+            for (axis, list) in [values.z(), values.m()].into_iter().enumerate() {
+                if let Some(&value) = list.and_then(|list| list.get(ordinal)).filter(|v| v.is_finite()) {
+                    let key = Offer { at, axis, value, kept: false };
+                    if let Ok(i) = offers.binary_search_by(|offer| order(offer, &key))
+                        && let Some(offer) = offers.get_mut(i)
+                    {
+                        offer.kept = true;
+                    }
+                }
+            }
+            ordinal += 1;
+        }
+        Ok::<_, RestoreError>(())
+    })?;
+    let mut previous = None;
+    let mut count = 0;
+    for offer in offers.into_iter().filter(|offer| !offer.kept) {
+        if previous != Some(offer.at) {
+            previous = Some(offer.at);
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 struct Match {
@@ -364,7 +543,8 @@ struct Match {
     distance: f64,
     values: [f64; 2],
     between: bool,
-    coincident_loss: [bool; 2],
+    offers_value: bool,
+    roundoff: [f64; 2],
     end_matches: bool,
 }
 
@@ -448,6 +628,7 @@ fn overlay_tolerance(domain: Extent) -> f64 {
 struct RestoreWindow<'a> {
     extent: Option<Extent>,
     blocked: Option<&'a Zm>,
+    filter_edges: bool,
 }
 
 fn has_blocked_value(blocked: &Zm, kept: [f64; 2], vertex: usize) -> bool {
@@ -457,18 +638,23 @@ fn has_blocked_value(blocked: &Zm, kept: [f64; 2], vertex: usize) -> bool {
         .any(|(offered, kept)| !kept.is_finite() && offered.and_then(|values| values.get(vertex)).is_some_and(|v| v.is_finite()))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
     coincident: usize,
     incompatible: usize,
+    oversized: usize,
     conflicts: Option<usize>,
 }
 
 impl Notices {
     pub(crate) fn with_conflicts() -> Self {
         Self { conflicts: Some(0), ..Self::default() }
+    }
+
+    pub(crate) fn oversized(&mut self) {
+        self.oversized += 1;
     }
 
     pub(crate) fn losses(&self, tool: &str) -> impl Iterator<Item = LossMessage> {
@@ -491,14 +677,25 @@ impl Notices {
             .filter(|&n| n > 0)
             .map(|n| format!("{n} point(s) keep the first input row's height or measure where the source values disagree"));
         let coincident = (self.coincident > 0)
-            .then(|| format!("{} point(s) lost a height or measure where coincident source vertices disagreed", self.coincident));
+            .then(|| format!("{} point(s) lost a height or measure where coincident source values disagreed", self.coincident));
         let incompatible = (self.incompatible > 0).then(|| {
             format!(
                 "{} point(s) could not take a height or measure because the input and overlay vertical systems differ or are unrecorded",
                 self.incompatible
             )
         });
-        let text = missing.into_iter().chain(coincident).chain(incompatible).chain(conflict).collect::<Vec<_>>();
+        let oversized = (self.oversized > 0).then(|| {
+            let advice = if tool == "Dissolve" {
+                "dissolve by a field or use fewer input features"
+            } else {
+                "use fewer input features or split a large feature"
+            };
+            format!(
+                "{} feature(s) were too large to keep heights and measures in the memory planned. To keep them, {advice}",
+                self.oversized
+            )
+        });
+        let text = missing.into_iter().chain(coincident).chain(incompatible).chain(conflict).chain(oversized).collect::<Vec<_>>();
         (!text.is_empty()).then(|| LossMessage { code: LossCode::DroppedZm, text: format!("{tool}: {}", text.join("; ")) })
     }
 
@@ -524,9 +721,15 @@ impl Notices {
         (domain, scope): (Extent, Extent),
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        let blocked = Self::default().restore_near(made, std::iter::once(mask), domain, scope, tool)?;
-        let window = RestoreWindow { extent: Some(scope), blocked: blocked.as_ref() };
-        self.restore_rows(made, std::iter::once(input), domain, window, crate::convert::to_plane, tool)
+        let mut lookup = Self::default();
+        let blocked = lookup.restore_near(made, std::iter::once(mask), domain, scope, tool)?;
+        let window = RestoreWindow { extent: Some(scope), blocked: blocked.as_ref(), ..RestoreWindow::default() };
+        let previous = self.oversized;
+        let restored = self.restore_rows(made, std::iter::once(input), domain, window, crate::convert::to_plane, tool)?;
+        if restored.is_none() && lookup.oversized > 0 && self.oversized == previous {
+            self.oversized();
+        }
+        Ok(restored)
     }
 
     pub(crate) fn restore_near<'a>(
@@ -564,6 +767,22 @@ impl Notices {
         self.restore_with_domain(made, rows, (Some(domain), window, None), project, tool)
     }
 
+    pub(crate) fn restore_dissolve<'a>(
+        &mut self,
+        made: &Geometry,
+        rows: impl Iterator<Item = RowRef<'a>>,
+        domain: Option<Extent>,
+        source_count: usize,
+    ) -> Result<Option<Zm>, String> {
+        // Try the point index whenever the full lookup would exceed scratch, or when
+        // a much smaller result makes the point index cheap beside the source index.
+        let full_limit = rustgis_data::memory::thread_scratch() / SOURCE_VERTEX_BYTES;
+        let filter_edges = source_count > full_limit || source_count >= made.coord_count().saturating_mul(8).max(4096);
+        let project = |c| if domain.is_some() { crate::convert::to_plane(c) } else { c };
+        let window = RestoreWindow { filter_edges, ..RestoreWindow::default() };
+        self.restore_with_domain(made, rows, (domain, window, None), project, "Dissolve")
+    }
+
     /// The output never passed through an overlay grid. Only coincident vertices and points
     /// lying on a source edge can take a value.
     pub(crate) fn restore_unrounded<'a>(
@@ -596,13 +815,43 @@ impl Notices {
         &mut self,
         made: &Geometry,
         rows: impl Iterator<Item = RowRef<'a>>,
-        (domain, RestoreWindow { extent: scope, blocked }, made_point): (Option<Extent>, RestoreWindow<'_>, Option<Coord>),
+        location: (Option<Extent>, RestoreWindow<'_>, Option<Coord>),
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
+        let mut attempt = self.clone();
+        match attempt.try_restore_with_domain(made, rows, location, project, tool) {
+            Ok(values) => {
+                *self = attempt;
+                Ok(values)
+            }
+            Err(RestoreError::Capacity) => {
+                crate::control::check()?;
+                self.oversized();
+                Ok(None)
+            }
+            Err(RestoreError::Failed(error)) => Err(error),
+        }
+    }
+
+    fn try_restore_with_domain<'a>(
+        &mut self,
+        made: &Geometry,
+        rows: impl Iterator<Item = RowRef<'a>>,
+        (domain, RestoreWindow { extent: scope, blocked, filter_edges }, made_point): (Option<Extent>, RestoreWindow<'_>, Option<Coord>),
+        project: impl Fn(Coord) -> Coord,
+        tool: &str,
+    ) -> Result<Option<Zm>, RestoreError> {
         let prefer_whole = self.conflicts.is_none();
         let mut vertices = Vec::new();
-        let mut limit = None;
+        let mut window = None;
+        let mut points = None;
+        // The overlay can round twice and change grid size between those rounds.
+        let precision = if made_point.is_some() {
+            Precision::ComputedPoint
+        } else {
+            domain.map_or(Precision::Exact, |area| Precision::Overlay(overlay_tolerance(area)))
+        };
         let mut dimensions = [false; 2];
         let mut whole = None;
         let mut kept = [false; 2];
@@ -611,7 +860,13 @@ impl Notices {
             crate::control::check()?;
             let (Some(zm), Some(g)) = (row.zm(), row.geometry()) else { continue };
             if whole.is_none() && vertices.is_empty() && (prefer_whole || rows.peek().is_none()) {
-                let place = heights::retained_vertices(&g, made, tool)?;
+                let place = if domain.is_none() {
+                    // Converting a multipoint to a point may choose one of several
+                    // coincident values. A true whole feature keeps every occurrence.
+                    heights::whole(&g, made)
+                } else {
+                    heights::retained_vertices(&g, made, tool)?
+                };
                 if let Some(place) = place {
                     let values = match place {
                         heights::Whole::Same => zm,
@@ -639,9 +894,19 @@ impl Notices {
             for (active, supplied) in dimensions.iter_mut().zip(ordinates) {
                 *active |= supplied.is_some();
             }
-            // Vertex records, packed tree construction and a worst-case candidate list.
-            let limit = *limit.get_or_insert_with(rustgis_data::memory::thread_scratch) / (2 * size_of::<Vertex>() + 72);
-            Source::add(&mut vertices, &g, ordinates, &project, tool, Window { extent: scope, limit })?;
+            let (budget, limit) = if let Some(window) = window {
+                window
+            } else {
+                let available = rustgis_data::memory::thread_scratch();
+                let point_bytes = made.coord_count().saturating_mul(2 * size_of::<(f64, f64)>());
+                if filter_edges && point_bytes <= available / 8 {
+                    points = Some(OutputPoints::new(made, &project, precision.search_radius(Coord::new(0.0, 0.0)))?);
+                }
+                let budget = if points.is_some() { available - point_bytes } else { available };
+                (budget, budget / SOURCE_VERTEX_BYTES)
+            };
+            window = Some((budget, limit));
+            Source::add(&mut vertices, &g, ordinates, &project, Window { extent: scope, limit, points: points.as_ref() })?;
         }
         let whole_dimensions = whole.as_deref().map_or([false; 2], |zm| [zm.z().is_some(), zm.m().is_some()]);
         if vertices.is_empty() && dimensions == whole_dimensions {
@@ -657,22 +922,17 @@ impl Notices {
             }
             return Ok(whole.map(Cow::into_owned));
         }
-        let source = (!vertices.is_empty()).then(|| Source::indexed(vertices, tool)).transpose()?;
-        // Each overlay round moves each axis by at most half a step. Two rounds can move a
-        // vertex by sqrt(2) steps. A preparatory union can also move the domain's bounds across
-        // a grid-size threshold, so allow the step of the bounds padded by one original step.
-        let precision = if made_point.is_some() {
-            Precision::ComputedPoint
-        } else {
-            domain.map_or(Precision::Exact, |area| Precision::Overlay(overlay_tolerance(area)))
-        };
+        let offer_limit = window
+            .map_or(0, |(budget, _)| budget.saturating_sub(vertices.len().saturating_mul(SOURCE_VERTEX_BYTES)) / (2 * size_of::<Offer>()));
+        let source = (!vertices.is_empty()).then(|| Source::indexed(vertices)).transpose()?;
         let [z, m] = dimensions;
         let (old_z, old_m) = (whole.as_deref().and_then(Zm::z), whole.as_deref().and_then(Zm::m));
         let mut ordinal = 0;
-        let mut taken = Taken::new(z, m);
+        let mut taken = Taken::with_vertex_capacity(z, m, made.coord_count())?;
         let mut candidates = Vec::new();
+        let mut offers = Vec::new();
         if let Some(source) = &source {
-            candidates.try_reserve_exact(source.vertices.len()).map_err(|e| heights::no_memory(tool, &e))?;
+            candidates.try_reserve_exact(source.vertices.len())?;
         }
         parts(made, |part, ring| {
             for (i, &c) in part.iter().enumerate() {
@@ -689,9 +949,30 @@ impl Notices {
                     let at = made_point.unwrap_or_else(|| project(c));
                     let (positions, end) = adjacent(part, i, ring);
                     let candidates_at = positions.map(|pos| pos.and_then(|pos| part.get(pos)).map(|&p| project(p)));
-                    let coincident = candidates_at.contains(&Some(at));
                     let neighbors = candidates_at.map(|p| p.filter(|p| p.is_finite() && *p != at));
-                    placed = source.locate(at, neighbors, (coincident, end), precision, &mut candidates)?;
+                    let site = Site { at, neighbors, end };
+                    placed = source.locate(site, precision, &mut candidates)?;
+                    for (axis, (range, pinned)) in placed.offers.iter().zip(pinned).enumerate() {
+                        if pinned.is_some() || range.is_empty() {
+                            continue;
+                        }
+                        for (i, &id) in candidates.get(range.clone()).into_iter().flatten().enumerate() {
+                            if i.is_multiple_of(4096) {
+                                crate::control::check()?;
+                            }
+                            let Some(matched) =
+                                source.vertices.get(id).and_then(|v| v.match_at(site, precision)).filter(|m| m.offers_value)
+                            else {
+                                continue;
+                            };
+                            let Some(value) = matched.values.get(axis).copied().filter(|value| value.is_finite()) else { continue };
+                            if offers.len() == offer_limit {
+                                return Err(RestoreError::Capacity);
+                            }
+                            offers.try_reserve(1)?;
+                            offers.push(Offer { at, axis, value, kept: false });
+                        }
+                    }
                 }
                 let mut interpolated = false;
                 let mut missing = false;
@@ -717,22 +998,37 @@ impl Notices {
                 self.interpolated += usize::from(interpolated);
                 self.incompatible += usize::from(incompatible);
                 self.missing += usize::from(missing && !incompatible);
-                let lost = placed.coincident_loss.into_iter().zip(pinned).any(|(lost, fixed)| lost && fixed.is_none());
-                self.coincident += usize::from(lost);
                 if let Some(conflicts) = &mut self.conflicts {
                     *conflicts += usize::from(placed.conflict);
                 }
                 taken.take_values(placed.values, tool)?;
             }
-            Ok(())
+            Ok::<_, RestoreError>(())
         })?;
-        Ok(Some(taken.zm(tool)?))
+        let values = taken.zm(tool)?;
+        self.coincident += count_unkept(made, &values, offers, &project, made_point)?;
+        Ok(Some(values))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusing_an_ordinate_lookup_preserves_cancellation() {
+        let c = Coord::new;
+        let source = source_fixture(Geometry::Line(vec![vec![c(0.0, 0.0), c(2.0, 0.0)]]), Some(vec![0.0; 2]), None);
+        let made = Geometry::Line(vec![vec![c(1.0, 0.0), c(2.0, 0.0)]]);
+        let control = crate::control::Control::cancelled_at_look(2);
+        let _installed = crate::control::install(Some(control));
+        let mut notices = Notices::default();
+        let result = rustgis_data::threads::within_share(1, 600, || {
+            notices.restore_unrounded(&made, source.features.rows(), std::convert::identity, "Dissolve")
+        });
+        assert_eq!(result.unwrap_err(), crate::control::CANCELLED);
+        assert!(notices.losses("Dissolve").next().is_none());
+    }
 
     fn overlay_fixture(own: Geometry, z: Vec<f64>, m: Vec<f64>, made: &Geometry) -> (Zm, Notices) {
         use rustgis_data::{GeometryType, Shape};
@@ -991,14 +1287,165 @@ mod tests {
         let made = Geometry::Line(vec![vec![c(23.25, 23.25), c(24.75, 24.75)]]);
         let scope = search_extent(made.extent(), own.extent());
         let mut records = Vec::new();
-        Source::add(&mut records, &own, [Some(&z), Some(&m)], std::convert::identity, "Clip", Window { extent: Some(scope), limit: 4 })
-            .unwrap();
+        Source::add(
+            &mut records,
+            &own,
+            [Some(&z), Some(&m)],
+            std::convert::identity,
+            Window { extent: Some(scope), limit: 4, points: None },
+        )
+        .unwrap();
         let positions = records.iter().map(|v| v.at).collect::<Vec<_>>();
         assert_eq!(positions, [c(23.0, 23.0), c(24.0, 24.0)]);
-        let source = Source::indexed(records, "Clip").unwrap();
-        let matched = source.locate(c(24.75, 24.75), [None; 2], (false, None), Precision::Exact, &mut Vec::new()).unwrap();
+        let source = Source::indexed(records).unwrap();
+        let matched =
+            source.locate(Site { at: c(24.75, 24.75), neighbors: [None; 2], end: None }, Precision::Exact, &mut Vec::new()).unwrap();
         assert!((matched.values[0] - 24.75).abs() < 1e-10);
         assert!((matched.values[1] - 9975.25).abs() < 1e-10);
+    }
+
+    #[test]
+    fn dissolve_ignores_blend_roundoff_but_counts_a_real_height_difference() {
+        let c = Coord::new;
+        let a = c(0.0, 0.0);
+        let b = c(10.0, 0.0);
+        let cut = c(3.0, 0.0);
+        let (start, end, t) = (1.0, 0.3, 0.3);
+        // Two ways to evaluate the same sloping plane's height at x=3.
+        let stored = start + (end - start) * t;
+        let blended = start * (1.0 - t) + end * t;
+        assert_ne!(stored, blended);
+        let edge = source_fixture(Geometry::Line(vec![vec![a, b]]), Some(vec![start, end]), None);
+        let made = Geometry::Line(vec![vec![cut, b]]);
+        for (height, count) in [(stored, 0), (stored + 0.001, 1)] {
+            let vertex = source_fixture(Geometry::Point(cut), Some(vec![height]), None);
+            for edge_first in [true, false] {
+                let (first, next) = if edge_first { (&edge, &vertex) } else { (&vertex, &edge) };
+                let mut notices = Notices::with_conflicts();
+                let values = notices
+                    .restore_unrounded(&made, first.features.rows().chain(next.features.rows()), std::convert::identity, "Dissolve")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(values.z().unwrap()[0], if edge_first { blended } else { height });
+                assert_eq!(notices.conflicts, Some(count));
+            }
+        }
+    }
+
+    #[test]
+    fn dissolve_boundary_index_matches_full_lookup() {
+        let c = Coord::new;
+        let mut seed = 723_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from((seed >> 16) % 20)
+        };
+        for scene in 0..192 {
+            let mut source = Dataset::new("source", rustgis_data::GeometryType::Polyline, vec![]);
+            let mut output = Vec::new();
+            let mut area = Extent::EMPTY;
+            for i in 0..40 {
+                let (x, y) = (random(), random());
+                let (a, b, d) = (c(x, y), c(x + 2.0, y + 2.0), c(x + 4.0, y));
+                let tree =
+                    if scene % 2 == 0 { Geometry::Line(vec![vec![a, b, d, a]]) } else { Geometry::Polygon(vec![vec![vec![a, b, d, a]]]) };
+                area = area.union(&tree.extent());
+                let z = vec![random(), random(), random(), random()];
+                let m = vec![random(), random(), f64::NAN, random()];
+                source.push_next_shape(Some(rustgis_data::Shape::with_zm(tree, Zm::new(Some(z), Some(m)).unwrap()).unwrap()), vec![]);
+                if i % 9 == scene % 9 {
+                    let at = c(x + 1.0, if scene % 3 == 0 { (y + 1.0).next_up() } else { y + 1.0 });
+                    output.push(vec![a, at, b, d, a]);
+                }
+            }
+            let made = if scene % 2 == 0 {
+                Geometry::Line(output)
+            } else {
+                Geometry::Polygon(output.into_iter().map(|ring| vec![ring]).collect())
+            };
+            let restore = |filter_edges| {
+                let mut notices = Notices::with_conflicts();
+                let domain = (scene % 3 != 1).then_some(area);
+                let place = RestoreWindow { filter_edges, ..RestoreWindow::default() };
+                let values = notices
+                    .restore_with_domain(&made, source.features.rows(), (domain, place, None), std::convert::identity, "Dissolve")
+                    .unwrap();
+                (values, notices.losses("Dissolve").map(|loss| (loss.code, loss.text)).collect::<Vec<_>>())
+            };
+            assert_eq!(restore(true), restore(false), "scene {scene}");
+        }
+    }
+
+    #[test]
+    fn dissolve_boundary_index_uses_the_same_scratch_as_source_edges() {
+        let c = Coord::new;
+        let mut source = Dataset::new("source", rustgis_data::GeometryType::Polygon, vec![]);
+        let boundary = vec![c(0.0, 0.0), c(10.0, 0.0), c(10.0, 10.0), c(0.0, 10.0), c(0.0, 0.0)];
+        let made = Geometry::Polygon(vec![vec![boundary]]);
+        let interior = vec![c(3.0, 3.0), c(4.0, 3.0), c(4.0, 4.0), c(3.0, 4.0), c(3.0, 3.0)];
+        let add = |dataset: &mut Dataset, geometry: Geometry, z| {
+            let zm = Zm::new(Some(vec![z; geometry.coord_count()]), None).unwrap();
+            dataset.push_next_shape(Some(rustgis_data::Shape::with_zm(geometry, zm).unwrap()), vec![]);
+        };
+        add(&mut source, made.clone(), 7.0);
+        for _ in 0..18 {
+            add(&mut source, Geometry::Polygon(vec![vec![interior.clone()]]), 20.0);
+        }
+        let result = |scratch| {
+            rustgis_data::threads::within_share(1, scratch, || {
+                let mut notices = Notices::with_conflicts();
+                let value = notices.restore_dissolve(&made, source.features.rows(), Some(made.extent()), 95).unwrap();
+                (value, notices.oversized)
+            })
+        };
+        let (restored, oversized) = result(4 * 1024);
+        assert_eq!(restored.unwrap().z().unwrap(), [7.0; 5]);
+        assert_eq!(oversized, 0);
+        let (restored, oversized) = result(600);
+        assert!(restored.is_none());
+        assert_eq!(oversized, 1);
+    }
+
+    #[test]
+    fn overlay_only_checks_coincident_values_from_the_selected_input() {
+        let c = Coord::new;
+        let repeated = Geometry::Line(vec![vec![c(0.0, 0.0), c(10.0, 0.0), c(0.0, 0.0)]]);
+        let made = Geometry::Line(vec![vec![c(0.0, 0.0), c(10.0, 0.0)]]);
+        let input = source_fixture(repeated.clone(), Some(vec![0.0, 10.0, 20.0]), None);
+        let mask = source_fixture(repeated, Some(vec![100.0, 110.0, 120.0]), None);
+        let mut notices = Notices::default();
+        let restored = notices
+            .restore_in(&made, input.features.rows().chain(mask.features.rows()), made.extent(), std::convert::identity, "Clip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.z().unwrap(), [0.0, 10.0]);
+        assert_eq!(notices.coincident, 1);
+        let mut whole = Notices::default();
+        let geometry = input.features.geometry(0).unwrap();
+        let restored = whole
+            .restore_in(&geometry, input.features.rows().chain(mask.features.rows()), made.extent(), std::convert::identity, "Clip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.z().unwrap(), [0.0, 10.0, 20.0]);
+        assert_eq!(whole.coincident, 0);
+    }
+
+    #[test]
+    fn a_rebuilt_crossing_is_quiet_only_if_both_values_survive() {
+        let c = Coord::new;
+        let origin = c(0.0, 0.0);
+        let line = Geometry::Line(vec![vec![c(-4.0, -4.0), origin, c(4.0, 4.0), c(-4.0, 4.0), origin, c(4.0, -4.0)]]);
+        let source = source_fixture(line, Some(vec![1.0, 2.0, 3.0, 49.0, 50.0, 51.0]), None);
+        for (second, expected, lost) in
+            [(vec![c(-2.0, 2.0), origin, c(2.0, -2.0)], 50.0, 0), (vec![c(-2.0, -2.0), origin, c(2.0, 2.0)], 2.0, 1)]
+        {
+            let made = Geometry::Line(vec![vec![c(-2.0, -2.0), origin, c(2.0, 2.0)], second]);
+            let mut notices = Notices::default();
+            let values = notices.restore_unrounded(&made, source.features.rows(), std::convert::identity, "Clip").unwrap().unwrap();
+            assert_eq!(values.z().unwrap()[1], 2.0);
+            assert_eq!(values.z().unwrap()[4], expected);
+            assert_eq!(notices.coincident, lost);
+        }
     }
 
     #[test]

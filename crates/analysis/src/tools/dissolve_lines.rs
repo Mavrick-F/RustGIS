@@ -176,32 +176,34 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
         if let Some(geometry) = shape {
             let zm = if has_values {
                 let mut dimensions = [false; 2];
+                let mut source_count = 0usize;
                 for &row in &records {
                     if pace.stop(1) {
                         return Err(crate::control::Cancelled.into());
                     }
-                    if let Some(zm) = ds.features.zm(row) {
+                    if let Some(row) = ds.features.row(row)
+                        && let Some(zm) = row.zm()
+                    {
                         dimensions[0] |= zm.z().is_some();
                         dimensions[1] |= zm.m().is_some();
-                    }
-                    if dimensions == [true; 2] {
-                        break;
+                        source_count = source_count.saturating_add(row.coord_count());
                     }
                 }
                 let lists = dimensions.into_iter().filter(|active| *active).count();
                 let storage = crate::heights::bytes_for_dimensions(lists, geometry.coord_count());
                 let bytes = retained_bytes.saturating_add(usize::try_from(storage).unwrap_or(usize::MAX));
                 if bytes > budget {
-                    return Err(memory_budget_error(bytes, budget));
+                    heights.oversized();
+                    None
+                } else {
+                    records.sort_unstable();
+                    let values =
+                        heights.restore_dissolve(&geometry, records.iter().filter_map(|&r| ds.features.row(r)), None, source_count)?;
+                    if values.is_some() {
+                        retained_bytes = bytes;
+                    }
+                    values
                 }
-                retained_bytes = bytes;
-                records.sort_unstable();
-                heights.restore_unrounded(
-                    &geometry,
-                    records.iter().filter_map(|&r| ds.features.row(r)),
-                    std::convert::identity,
-                    "Dissolve",
-                )?
             } else {
                 None
             };

@@ -5813,18 +5813,23 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         let n = records.len() as i64;
         // Its records' polygons in their order, as one list: each record has one ([`has_polygon`]).
         let mut parts = Vec::with_capacity(records.len());
-        let mut has_values = false;
+        let mut source_count = 0usize;
         for &r in &records {
             crate::control::check()?;
-            has_values |= ds.features.row(r).is_some_and(|f| f.has_zm());
+            if let Some(row) = ds.features.row(r).filter(|row| row.has_zm()) {
+                source_count = source_count.saturating_add(row.coord_count());
+            }
             if let Some(mp) = ds.features.geometry(r).and_then(|g| polygon_of(&g)) {
                 parts.extend(mp.0);
             }
         }
         crate::control::check()?;
         // Let go of once read into the overlay, not held beside it.
-        let domain =
-            if has_values { parts.iter().fold(Extent::EMPTY, |bounds, part| bounds.union(&merc_extent(part))) } else { Extent::EMPTY };
+        let domain = if source_count > 0 {
+            parts.iter().fold(Extent::EMPTY, |bounds, part| bounds.union(&merc_extent(part)))
+        } else {
+            Extent::EMPTY
+        };
         let u = rustgis_data::overlay::union_all_owned(parts);
         let mut attrs = if fi.is_some() { vec![key, Value::Int(n)] } else { vec![Value::Int(n)] };
         if !requests.is_empty() {
@@ -5836,9 +5841,9 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         let shape = from_multipolygon(&u);
         no_shape += usize::from(shape.is_none());
         if let Some(geometry) = shape {
-            let zm = if has_values {
+            let zm = if source_count > 0 {
                 records.sort_unstable();
-                heights.restore(&geometry, records.iter().filter_map(|&r| ds.features.row(r)), domain, "Dissolve")?
+                heights.restore_dissolve(&geometry, records.iter().filter_map(|&r| ds.features.row(r)), Some(domain), source_count)?
             } else {
                 None
             };

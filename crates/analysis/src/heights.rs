@@ -110,6 +110,18 @@ impl Taken {
         Taken { z: z.then(Vec::new), m: m.then(Vec::new) }
     }
 
+    /// Reserve the output ordinates as well as room to combine both lists into a single Zm.
+    pub(crate) fn with_vertex_capacity(z: bool, m: bool, vertices: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut taken = Self::new(z, m);
+        if let Some(values) = &mut taken.z {
+            values.try_reserve_exact(vertices.saturating_mul(1 + usize::from(m)))?;
+        }
+        if let Some(values) = &mut taken.m {
+            values.try_reserve_exact(vertices)?;
+        }
+        Ok(taken)
+    }
+
     /// None yet, to take what `zm` has.
     pub(crate) fn like(zm: &Zm) -> Taken {
         Taken::new(zm.z().is_some(), zm.m().is_some())
