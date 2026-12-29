@@ -134,6 +134,8 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 set by a saved `layer.tone` step),
 `layer-tone-mask` (a tone applied only inside or outside a polygon layer, stored as `tone.mask` or
 given as `mask` by a saved `layer.tone` step),
+`blend-add` (a layer or tile layer of additive blend, stored as `"blend": "Add"` or set by a saved
+`layer.blend`, `map.addTiles` or `map.setTiles` step),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
@@ -381,6 +383,10 @@ itself and `map.addTiles` already keep both and need nothing new.
 A saved `map.addTiles` step choosing a Protomaps basemap `flavour` requires `pmtiles-flavour`.
 An older reader would replay it with the automatic style. The tile layer itself keeps ordinary
 `styleLayers` and needs no new capability.
+
+A saved `raster.mosaic` step whose `operator` isn't `first` requires `raster-mosaic-operator`. An
+older reader would warn that it ignores the key and keep the first input's value in every overlap.
+`"first"` and `null` need nothing.
 
 Projects and map files that keep what an Earth Engine layer shows (`earthEngine` on a tile layer or a
 raster read from a box, written by `ee.add`) require `earth-engine-source`, as do saved `ee.add` steps
