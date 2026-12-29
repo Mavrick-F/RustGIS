@@ -51,6 +51,7 @@ fn code(name: &str) -> LossCode {
 }
 
 struct Coverage<'a> {
+    reference_scale: bool,
     name: String,
     report: &'a mut Report,
 }
@@ -76,7 +77,13 @@ impl Coverage<'_> {
             let name = v.kind();
             let what = if name.starts_with("CIM") { name } else { key };
             let expression = key.eq_ignore_ascii_case("expression") || key.eq_ignore_ascii_case("valueExpression");
-            let loss = if expression { LossCode::DroppedArcgisExpression } else { code(what) };
+            let loss = if key == "layer" && !inside {
+                LossCode::DroppedArcgisLayer
+            } else if expression {
+                LossCode::DroppedArcgisExpression
+            } else {
+                code(what)
+            };
             let array = v.array();
             if !array && (!inside || matches!(loss, LossCode::DroppedArcgisExpression | LossCode::DroppedArcgisPopup)) {
                 self.lost(loss, what);
@@ -91,6 +98,9 @@ impl Coverage<'_> {
     }
     fn rest(&mut self, item: Item<'_>, used: &[&str]) {
         for (k, v) in item.children() {
+            if !self.reference_scale && k.eq_ignore_ascii_case("scaleSymbols") && item.kind().ends_with("Layer") {
+                continue;
+            }
             if k == "type" || used.iter().any(|s| s.eq_ignore_ascii_case(k)) || quiet::quiet(item, k, v) {
                 continue;
             }
@@ -135,7 +145,7 @@ fn epsg(crs: Item<'_>) -> Option<u32> {
 
 pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, String> {
     document::parse(bytes, |root| {
-        let mut c = Coverage { name: "ArcGIS Pro".into(), report };
+        let mut c = Coverage { name: "ArcGIS Pro".into(), report, reference_scale: false };
         let map = match root.kind() {
             "CIMLayerDocument" => root,
             "CIMMapDocument" => root.get("mapDefinition"),
@@ -213,6 +223,33 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
         }
         Ok(project)
     })
+}
+
+// CIMVectorLayers, CIMFieldDescription. Like edit.fieldAlias, retain
+// the physical name and limit display names to 255 characters.
+fn field_aliases(table: Item<'_>, c: &mut Coverage<'_>) -> Result<Vec<(String, String)>, String> {
+    let mut aliases = Vec::new();
+    let mut seen = HashSet::new();
+    for d in table.list("fieldDescriptions") {
+        check()?;
+        let field = d.get("fieldName").text();
+        let alias = d.get("alias").text().trim();
+        if !alias.is_empty() && alias != field {
+            if field.is_empty() || field.len() > 4096 || alias.chars().nth(255).is_some() || !seen.insert(field.to_ascii_lowercase()) {
+                c.lost(LossCode::DroppedArcgisSetting, "field alias");
+            } else {
+                aliases.push((field.into(), alias.into()));
+            }
+        }
+        if !d.get("visible").enabled() {
+            c.lost(LossCode::DroppedArcgisSetting, "hidden field");
+        }
+        if d.get("numberFormat").present() {
+            c.lost(LossCode::DroppedArcgisSetting, "field number format");
+        }
+        c.rest(d, &["fieldName", "alias", "visible", "numberFormat"]);
+    }
+    Ok(aliases)
 }
 
 /// Missing data still leaves an editable layer, including on the web.
@@ -296,10 +333,32 @@ fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
 }
 
 fn map_settings(map: Item<'_>, project: &mut Project, c: &mut Coverage<'_>) {
+    c.reference_scale = map.get("referenceScale").num().is_some_and(|x| x > 0.);
     let crs = map.get("spatialReference");
     if let Some(wkid) = epsg(crs) {
         project.crs = Some(format!("EPSG:{wkid}"));
-        c.rest(crs, &["latestWkid", "wkid"]);
+        // Horizontal grid metadata and the alternate spelling of the
+        // resolved CRS. Datum transforms and vertical systems still count.
+        c.rest(
+            crs,
+            &[
+                "latestWkid",
+                "wkid",
+                "wkt",
+                "wkt2",
+                "xOrigin",
+                "yOrigin",
+                "zOrigin",
+                "mOrigin",
+                "xyScale",
+                "zScale",
+                "mScale",
+                "xyTolerance",
+                "zTolerance",
+                "mTolerance",
+                "highPrecision",
+            ],
+        );
     } else {
         c.omitted("spatialReference", crs)
     }
@@ -347,15 +406,19 @@ fn add_layer(
             }
         }
         "CIMFeatureLayer" => {
-            c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency"]);
+            c.rest(v, &["uRI", "name", "visibility", "renderer", "featureTable", "transparency", "labelClasses", "labelVisibility"]);
+            for _ in v.list("labelClasses") {
+                check()?;
+                c.lost(LossCode::DroppedArcgisSetting, "label class");
+            }
             let table = v.get("featureTable");
-            c.rest(table, &["dataConnection"]);
+            c.rest(table, &["dataConnection", "fieldDescriptions"]);
             let render = v.get("renderer");
             let renderer = renderer::read(render, c)?;
             let categories_by = renderer.as_ref().and_then(|r| {
                 r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
             });
-            let style = Style { renderer, categories_by, transparency, ..Default::default() };
+            let style = Style { field_aliases: field_aliases(table, c)?, renderer, categories_by, transparency, ..Default::default() };
             let source = connection(table.get("dataConnection"), dir, c).unwrap_or_else(|| {
                 c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
                 empty(render)
