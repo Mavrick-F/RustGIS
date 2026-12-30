@@ -4063,21 +4063,22 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
 /// Choose the format before opening the desktop save dialog or downloading the file.
 fn export_layout_button(ui: &mut Ui, app: &mut RustGisApp, label: &str, desc: &str) {
     big_form_menu(ui, app, "export", label, desc, |ui, app| {
-        let (default, resolutions): (u32, &[u32]) =
-            if app.services.download.is_some() { (150, &[96, 150, 300]) } else { (200, &[96, 150, 200, 300]) };
-        let chosen = app.ui.layout_export_dpi.get_or_insert(default);
+        let downloads = app.services.download.is_some();
+        let (default, resolutions): (u32, &[u32]) = if downloads { (150, &[96, 150, 300]) } else { (200, &[96, 150, 200, 300]) };
+        let mut dpi = app.ui.layout_export_dpi.unwrap_or(default);
         ui.label(tl!("Resolution"));
         ui.horizontal(|ui| {
-            for &dpi in resolutions {
-                let text = crate::i18n::fmt("{dpi} dpi", &[("dpi", &dpi.to_string())]);
-                ui.radio_value(chosen, dpi, text);
+            for &choice in resolutions {
+                let text = crate::i18n::fmt("{dpi} dpi", &[("dpi", &choice.to_string())]);
+                if ui.radio_value(&mut dpi, choice, text).changed() {
+                    app.ui.layout_export_dpi = Some(dpi);
+                }
             }
         });
-        let dpi = *chosen;
         ui.separator();
-        for (format, label) in [("pdf", "PDF"), ("png", "PNG"), ("svg", "SVG")] {
+        for (format, download, save) in [("pdf", "PDF", "PDF…"), ("png", "PNG", "PNG…"), ("svg", "SVG", "SVG…")] {
             let params = json!({"format": format, "dpi": dpi});
-            menu_item(ui, app, "", label, "ui.exportLayout", params);
+            menu_item(ui, app, "", if downloads { download } else { save }, "ui.exportLayout", params);
         }
     });
 }
@@ -7207,6 +7208,7 @@ mod tests {
     #[test]
     fn the_desktop_layout_export_menu_opens_a_save_picker_for_png() {
         use base64::Engine;
+        use egui_kittest::kittest::NodeT;
 
         let mut app = cities();
         app.run("layout.new", json!({"name": "Study Area", "template": "blank"})).unwrap();
@@ -7222,13 +7224,13 @@ mod tests {
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Export").click();
         h.run();
         assert!(requests.lock().unwrap().is_empty());
-        assert_eq!(h.state().ui.layout_export_dpi, Some(200));
-        h.get_by_label("PDF");
-        h.get_by_label("SVG");
+        assert_eq!(h.get_by_label("200 dpi").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        assert!(h.query_by_label("PDF…").is_some(), "PDF must show that it opens a save dialog");
+        h.get_by_label("SVG…");
         h.get_by_label("96 dpi").click();
         h.run();
         assert_eq!(h.state().ui.layout_export_dpi, Some(96));
-        h.get_by_label("PNG").click();
+        h.get_by_label("PNG…").click();
         h.run();
 
         let requests = requests.lock().unwrap();
