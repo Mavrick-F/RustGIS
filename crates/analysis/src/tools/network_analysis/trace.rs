@@ -600,6 +600,8 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     let trace = Trace::build(&net.graph, &starts, barriers, p)?;
     let mut scratch = CycleScratch::default();
     let mut said = crate::heights::Between::default();
+    // The last row's heights and measures, which its next span reads too.
+    let mut held_values = None;
     begin(groups.len());
     for (index, group) in groups.enumerate() {
         check()?;
@@ -707,15 +709,19 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             }
             length += distance(from, to);
             if z || m {
-                let source = trace.sources.get(&span.edge).and_then(|segment| ds.features.zm(edge.row).map(|zm| (segment, zm)));
+                let source = trace
+                    .sources
+                    .get(&span.edge)
+                    .map(|segment| (segment, crate::heights::lists_of(ds, edge.row, &mut held_values)))
+                    .filter(|(_, (z, m))| z.is_some() || m.is_some());
                 for t in [span.lo, span.hi] {
-                    if let Some((segment, zm)) = &source {
-                        let (vertices, [lo, hi]) = **segment;
+                    if let Some((segment, lists)) = source {
+                        let (vertices, [lo, hi]) = *segment;
                         let fraction = lo + t * (hi - lo);
                         let missing_before = said.missing;
-                        let values = crate::heights::between_values(zm, vertices, fraction, &mut said)
+                        let values = crate::heights::between_lists(lists, vertices, fraction, &mut said)
                             .ok_or_else(|| crate::heights::misplaced(TOOL))?;
-                        let absent = (z && zm.z().is_none()) || (m && zm.m().is_none());
+                        let absent = (z && lists.0.is_none()) || (m && lists.1.is_none());
                         said.missing += usize::from(absent && said.missing == missing_before);
                         taken.take_values(values, TOOL)?;
                         supplied = true;

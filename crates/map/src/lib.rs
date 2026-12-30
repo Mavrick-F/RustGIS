@@ -1937,13 +1937,12 @@ impl Layer {
         }
     }
 
-    /// Whether its lines draw arrows, markers, an offset or a gradient along them, which follow each line's
-    /// direction:
-    /// merged, its lines are joined only head to tail ([`merge::lines`]).
+    /// Whether its lines draw arrows, markers, an offset or a gradient of two colours along them,
+    /// which follow each line's direction: merged, its lines are joined only head to tail ([`merge::lines`]).
     pub fn draws_along_lines(&self) -> bool {
         // An offset stroke too: turned round, a line's offset would move to its other side.
         let along = |strokes: &[LineStroke]| {
-            strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some() || s.offset != 0.0 || s.gradient.is_some())
+            strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some() || s.offset != 0.0 || s.fade().is_some_and(|g| g.from != g.to))
         };
         along(&self.line_strokes) || self.renderer.any_class_strokes(along)
     }
@@ -1986,7 +1985,7 @@ impl Layer {
     pub fn merged_shapes<'g>(
         &self,
         rows: &[usize],
-        geometry: impl Fn(usize) -> Option<std::borrow::Cow<'g, Geometry>> + Sync,
+        geometry: Shapes<'g>,
         shapes: (usize, usize),
         view: String,
         level: Option<i32>,
@@ -2444,7 +2443,7 @@ impl Layer {
         }
         let mut unplaced = None;
         let projected: Vec<Option<Geometry>> = if crs == Crs::LonLat {
-            self.dataset.features.rows().map(|r| r.geometry().map(|g| flat.project(&g))).collect()
+            self.dataset.features.rows().map(|r| flat.project_row(r)).collect()
         } else {
             match flat.held(crs) {
                 // Every place is drawn as it is, those longitude/latitude can't give too: the

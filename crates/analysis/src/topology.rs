@@ -256,7 +256,7 @@ pub fn merged_polygon_values<'a>(
     for (g, _) in inputs.clone() {
         g.for_each_coord(|c| domain.expand(crate::convert::to_plane(c)));
     }
-    let sources = inputs.map(|(g, zm)| zm.map(|zm| (std::borrow::Cow::Borrowed(g), zm)));
+    let sources = inputs.filter_map(|(g, zm)| zm.map(|zm| (std::borrow::Cow::Borrowed(g), zm)));
     let mut notices = crate::source_values::Notices::default();
     let zm = notices.restore_shapes(union, sources, domain, crate::convert::to_plane, "Merge")?;
     Ok((zm, notices.losses("Merge").collect()))
@@ -264,18 +264,15 @@ pub fn merged_polygon_values<'a>(
 
 /// Concatenates vertices for a point or line edit that gathers the input parts.
 pub fn joined_part_values<'a>(rows: impl Iterator<Item = rustgis_data::RowRef<'a>> + Clone) -> Result<Option<rustgis_data::Zm>, String> {
-    use rustgis_data::Zm;
-
-    let has = |dimension: fn(&Zm) -> Option<&[f64]>| rows.clone().any(|row| row.zm().as_deref().and_then(dimension).is_some());
-    let (z, m) = (has(Zm::z), has(Zm::m));
+    let (z, m) =
+        rows.clone().map(|row| row.zm_lists()).fold((false, false), |(z, m), lists| (z || lists.0.is_some(), m || lists.1.is_some()));
     if !z && !m {
         return Ok(None);
     }
     let mut taken = crate::heights::Taken::new(z, m);
     for row in rows {
-        let zm = row.zm();
         let n = row.coord_count();
-        let values = [zm.as_deref().and_then(Zm::z), zm.as_deref().and_then(Zm::m)];
+        let values: [_; 2] = row.zm_lists().into();
         for i in 0..n {
             if i.is_multiple_of(4096) {
                 crate::control::check()?;

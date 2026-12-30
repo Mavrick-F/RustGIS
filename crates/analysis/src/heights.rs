@@ -149,7 +149,19 @@ impl Taken {
     /// `reverse`. An error for a vertex `zm` has no value for, which would put the others on the
     /// wrong vertices.
     pub(crate) fn take(&mut self, zm: Option<&Zm>, at: Range<usize>, reverse: bool, tool: &str) -> Result<(), String> {
-        for (into, from) in [(&mut self.z, zm.and_then(Zm::z)), (&mut self.m, zm.and_then(Zm::m))] {
+        self.take_lists((zm.and_then(Zm::z), zm.and_then(Zm::m)), at, reverse, tool)
+    }
+
+    /// [`Taken::take`] of the heights and the measures as two lists, each where the geometry has
+    /// it ([`rustgis_data::RowRef::zm_lists`]).
+    pub(crate) fn take_lists(
+        &mut self,
+        (z, m): (Option<&[f64]>, Option<&[f64]>),
+        at: Range<usize>,
+        reverse: bool,
+        tool: &str,
+    ) -> Result<(), String> {
+        for (into, from) in [(&mut self.z, z), (&mut self.m, m)] {
             let Some(into) = into else { continue };
             let from = from.and_then(|values| values.get(at.clone())).ok_or_else(|| misplaced(tool))?;
             into.try_reserve(from.len()).map_err(|e| format!("{tool}: not enough memory for heights and measures: {e}"))?;
@@ -282,6 +294,23 @@ impl Between {
     }
 }
 
+/// A row's heights and measures as two lists, read in place.
+pub(crate) type Lists<'a> = (Option<&'a [f64]>, Option<&'a [f64]>);
+
+/// The heights and measures of a row, from `held` when it was the last asked for: finding them
+/// looks through every one, so a pass over a row's segments does it once
+/// ([`rustgis_data::RowRef::zm_lists`]).
+pub(crate) fn lists_of<'a>(ds: &'a Dataset, row: usize, held: &mut Option<(usize, Lists<'a>)>) -> Lists<'a> {
+    match held {
+        Some((of, lists)) if *of == row => *lists,
+        _ => {
+            let lists = ds.features.row(row).map_or((None, None), |f| f.zm_lists());
+            *held = Some((row, lists));
+            lists
+        }
+    }
+}
+
 /// The height and measure `t` of the way (0 to 1) from the first to the second of two vertices of
 /// `zm`'s geometry: at an end that vertex's, between two that are the same theirs, and between two
 /// that differ the value as far along, or none (NaN) when an end has none. `None` when the geometry
@@ -293,6 +322,12 @@ pub(crate) fn between(zm: &Zm, ends: [usize; 2], t: f64, said: &mut Between) -> 
 
 /// The two dimensions at a place on a source edge, without allocating a point's sidecar.
 pub(crate) fn between_values(zm: &Zm, ends: [usize; 2], t: f64, said: &mut Between) -> Option<[f64; 2]> {
+    between_lists((zm.z(), zm.m()), ends, t, said)
+}
+
+/// [`between_values`] of the heights and the measures as two lists, each where the geometry has it
+/// ([`rustgis_data::RowRef::zm_lists`]).
+pub(crate) fn between_lists((z, m): Lists<'_>, ends: [usize; 2], t: f64, said: &mut Between) -> Option<[f64; 2]> {
     let (mut interpolated, mut missing) = (false, false);
     let mut value = |values: Option<&[f64]>| -> Option<f64> {
         let Some(values) = values else { return Some(f64::NAN) };
@@ -308,7 +343,7 @@ pub(crate) fn between_values(zm: &Zm, ends: [usize; 2], t: f64, said: &mut Betwe
             v
         })
     };
-    let values = [value(zm.z())?, value(zm.m())?];
+    let values = [value(z)?, value(m)?];
     said.interpolated += usize::from(interpolated);
     said.missing += usize::from(missing);
     Some(values)

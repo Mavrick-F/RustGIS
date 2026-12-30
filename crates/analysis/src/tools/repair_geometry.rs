@@ -408,7 +408,7 @@ fn run_with_room(
                                 heights.removed_polygon_vertices(removed);
                                 (Cow::Owned(source), Cow::Owned(values))
                             };
-                            heights.restore_shapes(&g, std::iter::once(Some((source, values))), domain, std::convert::identity, TOOL)?
+                            heights.restore_shapes(&g, std::iter::once((source, values)), domain, std::convert::identity, TOOL)?
                         }
                     }
                 } else {

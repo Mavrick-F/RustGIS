@@ -528,10 +528,13 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             let mut values = BTreeMap::<_, Vec<[f64; 2]>>::new();
             let mut said = crate::heights::Between::default();
             let mut conflicts = 0usize;
+            // The last row's heights and measures: finding them looks through every one, and a
+            // long line has as many segments.
+            let mut held = None;
             for i in range.clone() {
                 crate::control::check()?;
                 if let Some(sg) = graph.segment(i) {
-                    let source = graph.source_vertices(i).and_then(|vertices| net.ds.features.zm(sg.row).map(|zm| (vertices, zm)));
+                    let source = graph.source_vertices(i).map(|vertices| (vertices, crate::heights::lists_of(net.ds, sg.row, &mut held)));
                     let mut stops = vec![(sg.from, search.cost(sg.a), search.source(sg.a))];
                     stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, f)| (at, 0.0, Some(f))));
                     // Facilities at one place: the first of them (in layer order, which the sort keeps) has it.
@@ -556,7 +559,7 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                                 Some(line) if joined => line.push(end),
                                 _ => lines.push(vec![start, end]),
                             }
-                            if let Some((vertices, zm)) = &source {
+                            if let Some((vertices, lists)) = source.filter(|(_, (z, m))| z.is_some() || m.is_some()) {
                                 let fraction = |idx: Option<usize>| {
                                     idx.and_then(|i| facilities.get(i))
                                         .map(|(_, p)| p.fraction)
@@ -566,7 +569,7 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                                 let tb = if stop + 2 == stops.len() { 1.0 } else { fraction(lb)? };
                                 let read = |share, said: &mut crate::heights::Between| {
                                     let t = share_between(ta, tb, share);
-                                    crate::heights::between_values(zm, *vertices, t, said).ok_or_else(|| crate::heights::misplaced(TOOL))
+                                    crate::heights::between_lists(lists, vertices, t, said).ok_or_else(|| crate::heights::misplaced(TOOL))
                                 };
                                 let mut repeated = crate::heights::Between::default();
                                 let first = read(from, if joined { &mut repeated } else { &mut said })?;
@@ -643,8 +646,8 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             attrs.extend([fid, Value::Float(from), Value::Float(breaks.get(band).copied().unwrap_or(0.0))]);
             let geometry = Geometry::Line(held(lines)?);
             let shape = if let Some(values) = values.remove(&(row, band, facility)) {
-                let zm = f.zm().ok_or_else(|| crate::heights::misplaced(TOOL))?;
-                let mut taken = crate::heights::Taken::like(&zm);
+                let (z, m) = f.zm_lists();
+                let mut taken = crate::heights::Taken::new(z.is_some(), m.is_some());
                 for (i, values) in values.into_iter().enumerate() {
                     if i.is_multiple_of(4096) {
                         crate::control::check()?;
