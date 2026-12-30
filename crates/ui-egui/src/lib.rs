@@ -5644,6 +5644,8 @@ impl RustGisApp {
         // Opened again while it is in a window of its own, the table's window comes forward.
         if id == "table.open" {
             self.table.window.forward = true;
+            // And with the control points in the dock, the table comes in front of them.
+            self.table.dock_front = table::DockFront::Table;
         }
         // So does the layout's, the same layout opened again while it is in its window (another
         // one opened brings it forward too: `layoutview::show_window`).
@@ -5706,7 +5708,8 @@ impl RustGisApp {
             if id == "service.add" {
                 return readjob::run(self, "service.add", params);
             }
-            // Widening a STAC search area takes longer the more its shapes cross, and a file of them is read (#5956).
+            // A STAC search waits for its server (#6339); widening a search area takes longer the more its shapes
+            // cross, and a file of them is read (#5956).
             if let Some(command) = ["stac.area", "stac.search", "stac.exportScript"].into_iter().find(|command| *command == id)
                 && rustgis_engine::cmd::stac_area::makes_ahead(command, &params)
             {
