@@ -21,7 +21,7 @@ pub enum Heights {
     Interpolates,
     /// It restores the values along the source paths of a cut feature.
     FollowsSource,
-    /// A curved replacement keeps the endpoints of each bent line and the whole of parts left alone.
+    /// It keeps the ends of each line it bends, and every vertex of the parts it leaves alone.
     KeepsBendEndpoints,
     /// It keeps source vertex values, interpolates along its source edges, and leaves other vertices empty.
     SingleSource,
@@ -424,6 +424,7 @@ pub(crate) fn between_lists((z, m): Lists<'_>, ends: [usize; 2], t: f64, said: &
         } else if t >= 1.0 {
             b
         } else {
+            // Each end weighted, so two far apart never overflow between them.
             let v = a * (1.0 - t) + b * t;
             interpolated |= v.is_finite();
             missing |= v.is_nan();
