@@ -1089,7 +1089,8 @@ fn with_pole_loop_notes(result: Result<ToolResult, String>, spec: &ToolSpec, inp
 /// (Z or M) and the features it made have none, and it said nothing of them itself (#726): most
 /// tools work in x and y and build their output from them, so whatever a tool does, heights given
 /// to it are kept or said to be dropped. A tool that keeps them for some of its features, or
-/// that says `dropped.zm` or `approximated.zm` itself, is left to its own account, but for the
+/// that says `dropped.zm` or `approximated.zm` itself, or that counts what it loses even when the
+/// rows it wrote had none, is left to its own account, but for the
 /// polygons it was given without them, read as the area their rings around a pole enclose. A result
 /// without features that have a geometry (a table, a selection, a raster, a file) drops nothing.
 fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &LoopsRead<'_>, p: &Value) -> Result<ToolResult, String> {
@@ -1152,7 +1153,19 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     if !shaped {
         return Ok(r);
     }
-    let reason = match (spec.id, made.first().map(|ds| ds.geometry_type)) {
+    // These count what they lose of the rows they write: those with values weren't reached, or were
+    // left out.
+    let made_type = made.first().map(|ds| ds.geometry_type);
+    let counts_its_own = match heights::of_tool(spec.id) {
+        Some(heights::Heights::SingleSource | heights::Heights::KeepsBendEndpoints) => true,
+        Some(heights::Heights::ServiceArea) => made_type == Some(rustgis_data::GeometryType::Polyline),
+        _ => false,
+    };
+    if counts_its_own {
+        r.losses.extend(as_areas);
+        return Ok(r);
+    }
+    let reason = match (spec.id, made_type) {
         ("buffer" | "serviceArea", Some(rustgis_data::GeometryType::Polygon)) => ". The polygon outline follows no source point or edge.",
         _ => ": the tool works in x and y",
     };
