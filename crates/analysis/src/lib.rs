@@ -1157,9 +1157,9 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     // left out.
     let made_type = made.first().map(|ds| ds.geometry_type);
     let counts_its_own = match heights::of_tool(spec.id) {
-        Some(heights::Heights::SingleSource | heights::Heights::KeepsBendEndpoints) => true,
+        None | Some(heights::Heights::Drops) => false,
         Some(heights::Heights::ServiceArea) => made_type == Some(rustgis_data::GeometryType::Polyline),
-        _ => false,
+        Some(_) => true,
     };
     if counts_its_own {
         r.losses.extend(as_areas);

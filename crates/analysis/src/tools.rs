@@ -15821,6 +15821,59 @@ mod tests {
         assert_eq!(actual, expected, "an erase zone that cuts nothing must not change the restored ordinates");
     }
 
+    /// A vertex repeated on the spot takes the value one of its repeats has (#6369).
+    #[test]
+    fn a_missing_height_at_a_repeated_vertex_does_not_hide_a_real_one() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+        let none = f64::NAN;
+        let mask = Geometry::Polygon(vec![vec![vec![c(-1.0, -1.0), c(2.0, -1.0), c(2.0, 1.0), c(-1.0, 1.0), c(-1.0, -1.0)]]]);
+        let mut zone = Dataset::new("mask", GeometryType::Polygon, vec![]);
+        zone.push_next(Some(mask), vec![]);
+        let run = |tool: &str, path: Vec<Coord>, z: Vec<f64>| {
+            let mut ds = Dataset::new("line", GeometryType::Polyline, vec![]);
+            let shape = Shape::with_zm(Geometry::Line(vec![path]), Zm::new(Some(z), None).unwrap()).unwrap();
+            ds.push_next_shape(Some(shape), vec![]);
+            let inputs = Map(HashMap::from([("line".into(), ds), ("mask".into(), zone.clone())]));
+            let made = crate::run(tool, &inputs, &serde_json::json!({"input": "line", "clip": "mask"})).unwrap();
+            let Output::Layer(out) = &made.output else { panic!("a layer") };
+            let z = out.features.zm(0).unwrap().z().unwrap().to_vec();
+            let lost = made.losses.iter().filter(|l| l.code == LossCode::DroppedZm).count();
+            (out.features.geometry(0).unwrap().into_owned(), z, lost)
+        };
+        let p = c(0.5, 0.2);
+        for tool in ["dissolve", "clip"] {
+            for middle in [[none, 7.0], [7.0, none], [7.0, 7.0]] {
+                let (_, z, lost) = run(tool, vec![c(0.0, 0.0), p, p, c(1.0, 0.0)], vec![0.0, middle[0], middle[1], 10.0]);
+                assert_eq!((z, lost), (vec![0.0, 7.0, 10.0], 0), "{tool} {middle:?}");
+            }
+            let (_, z, lost) = run(tool, vec![c(0.0, 0.0), p, p, c(1.0, 0.0)], vec![0.0, none, none, 10.0]);
+            assert!(z[1].is_nan() && lost == 0, "{tool}: {z:?}");
+        }
+    }
+
+    /// A tool that keeps heights says nothing of features with some that its result left out whole.
+    #[test]
+    fn a_clip_to_flat_features_gives_no_loss() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        lines.push_next(Some(Geometry::Line(vec![vec![c(0.2, 0.2), c(0.8, 0.8)]])), vec![]);
+        let away = Shape::with_zm(Geometry::Line(vec![vec![c(5.0, 5.0), c(6.0, 5.0)]]), Zm::new(Some(vec![3.0, 4.0]), None).unwrap());
+        lines.push_next_shape(Some(away.unwrap()), vec![]);
+        let mut zone = Dataset::new("mask", GeometryType::Polygon, vec![]);
+        zone.push_next(Some(sq(0.0, 0.0, 1.0)), vec![]);
+        let inputs = Map(HashMap::from([("lines".into(), lines), ("mask".into(), zone)]));
+        for (tool, p, said) in [
+            ("clip", serde_json::json!({"input": "lines", "clip": "mask"}), 0),
+            ("intersect", serde_json::json!({"input": "lines", "overlay": "mask"}), 0),
+            ("buffer", serde_json::json!({"input": "lines", "distance": 1, "units": "Meters"}), 1),
+        ] {
+            let made = crate::run(tool, &inputs, &p).unwrap();
+            assert_eq!(made.losses.iter().filter(|l| l.code == LossCode::DroppedZm).count(), said, "{tool}: {:?}", made.losses);
+        }
+    }
+
     #[test]
     fn clip_keeps_and_interpolates_heights_and_measures() {
         use rustgis_data::loss::LossCode;

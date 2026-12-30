@@ -511,17 +511,42 @@ impl Source {
             }
             let Some(v) = self.vertices.get(id).filter(|v| v.at.is_finite()) else { continue };
             if source != v.source {
-                placed.add(row, start..k);
+                placed.add(self.with_repeats(row), start..k);
                 row = RowMatches::default();
                 source = v.source;
                 start = k;
             }
             if let Some(matched) = v.match_at(site, precision) {
-                row.add(matched);
+                row.add(id, matched);
             }
         }
-        placed.add(row, start..candidates.len());
+        placed.add(self.with_repeats(row), start..candidates.len());
         Ok(placed)
+    }
+
+    /// `row` with each value its best vertex lacks taken from the nearest repeat of that vertex
+    /// (the same place again, next to it along the path) that has one. Another visit of the path to
+    /// the place isn't a repeat: its value is its own.
+    fn with_repeats(&self, mut row: RowMatches) -> RowMatches {
+        let Some(best) = row.best.as_mut().filter(|best| best.vertex) else { return row };
+        // The vertices `a` and `a + 1` are repeats.
+        let repeats = |a: usize| {
+            self.vertices.get(a).zip(self.vertices.get(a + 1)).is_some_and(|(v, next)| {
+                v.source == next.source && v.at == next.at && v.adjacent[1] == Some(next.at) && next.adjacent[0] == Some(v.at)
+            })
+        };
+        for (axis, (value, at_vertex)) in best.values.iter_mut().zip(row.at_vertex).enumerate() {
+            if !value.is_nan() || !at_vertex {
+                continue;
+            }
+            let back = std::iter::successors(Some(row.at), |&id| id.checked_sub(1).filter(|&before| repeats(before)));
+            let on = std::iter::successors(Some(row.at), |&id| repeats(id).then_some(id + 1));
+            let given = |id: usize| self.vertices.get(id).and_then(|v| v.values.get(axis)).copied().filter(|v| v.is_finite());
+            if let Some(found) = back.chain(on).find_map(given) {
+                *value = found;
+            }
+        }
+        row
     }
 }
 
@@ -586,6 +611,8 @@ fn values_differ(a: f64, b: f64, a_roundoff: f64, b_roundoff: f64) -> bool {
 
 struct RowMatches {
     best: Option<Match>,
+    /// The vertex of the best match, or the start of its edge.
+    at: usize,
     first: [f64; 2],
     first_roundoff: [f64; 2],
     differs: [bool; 2],
@@ -595,12 +622,12 @@ struct RowMatches {
 
 impl Default for RowMatches {
     fn default() -> Self {
-        Self { best: None, first: [f64::NAN; 2], first_roundoff: [0.0; 2], differs: [false; 2], at_vertex: [false; 2] }
+        Self { best: None, at: 0, first: [f64::NAN; 2], first_roundoff: [0.0; 2], differs: [false; 2], at_vertex: [false; 2] }
     }
 }
 
 impl RowMatches {
-    fn add(&mut self, matched: Match) {
+    fn add(&mut self, id: usize, matched: Match) {
         let seen = self.first.iter_mut().zip(&mut self.first_roundoff).zip(&mut self.differs);
         for (((first, first_roundoff), differs), (value, roundoff)) in seen.zip(matched.values.into_iter().zip(matched.roundoff)) {
             if matched.offers_value && value.is_finite() {
@@ -617,6 +644,7 @@ impl RowMatches {
         }
         if self.best.as_ref().is_none_or(|best| matched.cmp(best).is_gt()) {
             self.best = Some(matched);
+            self.at = id;
         }
     }
 }
@@ -659,8 +687,8 @@ impl Placed {
                 *roundoff = error;
                 *offers = if differs { candidates.clone() } else { 0..0 };
             } else if slot.is_nan() && at_vertex {
-                // The vertex followed has no value, but another at the same place does: lost unless
-                // the output has it there.
+                // The vertex followed has no value, but another visit to the place does: lost
+                // unless the output has it there.
                 *offers = candidates.clone();
             } else if slot.is_finite() && value.is_finite() {
                 self.conflict |= values_differ(*slot, value, *roundoff, error);
