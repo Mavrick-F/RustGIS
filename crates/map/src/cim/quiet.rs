@@ -52,7 +52,16 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
                 "refreshrateunit" => matches!(owner.get("refreshRate").num(), None | Some(-1. | 0.)),
                 "selectable" => true,
                 "timedisplay" if kind == "CIMMap" && value.kind() == "CIMMapTimeDisplay" => {
-                    !value.get("currentTimeExtent").present() && !value.get("timeValue").present() && !value.get("hasLiveData").is_true()
+                    // CIMMapTimeDisplay may serialize a TimeExtent with just
+                    // the Empty flag and neither endpoint. Preserve any other
+                    // content as a possible time filter.
+                    !value.get("hasLiveData").is_true()
+                        && ["currentTimeExtent", "timeValue"].iter().all(|k| {
+                            let extent = value.get(k);
+                            !extent.present()
+                                || (extent.kind() == "TimeExtent"
+                                    && extent.children().iter().all(|(key, _)| *key == "type" || key.eq_ignore_ascii_case("empty")))
+                        })
                 }
                 "studyareaspatialrel" => !owner.get("studyArea").present(),
                 "selectionsymbol" => !owner.get("useSelectionSymbol").enabled(),
