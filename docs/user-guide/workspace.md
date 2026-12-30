@@ -536,7 +536,7 @@ Each layer keeps its look:
   and effects of other kinds are left out, noted. These notes carry the loss codes
   [`dropped.style-effect`](loss-codes.md#dropped.style-effect) and
   [`approximated.style-effect`](loss-codes.md#approximated.style-effect).
-- **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
+- **Layer settings**: opacity, layer and feature blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and
   direction from its start angle, with the categories' colours, the background, outline,
@@ -1146,8 +1146,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   desktop, Fill and turning Auto Cache on run in the background: Cancel stops the fill after the
   layer it is on, and turns Auto Cache off. In the browser, and after a change of projection with
   Auto Cache on, the fill runs at once and can't be cancelled.
-- **Settings › Customize** chooses the ribbon's tabs and the Quick Access Toolbar's extra
-  buttons. Settings and Help always remain visible. **Help** opens the user guide and the
+- **Settings › Customize** chooses the ribbon's tabs and groups and the Quick Access Toolbar's
+  extra buttons. Settings and Help always remain visible. **Help** opens the user guide and the
   **Diagnostic Monitor** (frame rate, draw time, data size).
 - **Plugins**: **Plugins › Plugin Manager** installs, updates and removes [plugins](../plugins.md)
   from the registry at [plugins.rustgis.app](https://plugins.rustgis.app) or from a file.
