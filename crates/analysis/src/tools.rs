@@ -15341,6 +15341,7 @@ mod tests {
             (vec![b, a, a], vec![20.0, 20.0, 10.0], 1),
             (vec![a, a, b], vec![20.0, 20.0, 20.0], 0),
             (vec![a, a, b], vec![nan, 20.0, 20.0], 0),
+            (vec![a, a, b], vec![20.0, nan, 20.0], 1),
             (vec![a, a, a, b, b], vec![10.0, 15.0, 20.0, 20.0, 30.0], 2),
         ] {
             let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
@@ -15365,6 +15366,21 @@ mod tests {
                 }
             }
         }
+        // An area reached has an outline of its own, so it says that it lost what its lines keep.
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        let zm = Zm::new(Some(vec![10.0, 20.0]), None).unwrap();
+        lines.push_next_shape(Some(Shape::with_zm(Geometry::Line(vec![vec![a, b]]), zm).unwrap()), vec![]);
+        let mut at = Dataset::new("at", GeometryType::Point, vec![]);
+        at.push_next(Some(Geometry::Point(a)), vec![]);
+        let input = Map(HashMap::from([("lines".into(), lines), ("at".into(), at)]));
+        let p =
+            serde_json::json!({"network": "lines", "facilities": "at", "breaks": [5.0], "units": "Kilometers", "outputType": "Polygons"});
+        let result = crate::run("serviceArea", &input, &p).unwrap();
+        let Output::Layer(out) = &result.output else { panic!("a vector layer") };
+        assert_eq!(out.geometry_type, GeometryType::Polygon);
+        let said = result.losses.iter().filter(|l| l.code == LossCode::DroppedZm).collect::<Vec<_>>();
+        assert!(matches!(&said[..], [l] if l.text.contains("polygon outline")), "{said:?}");
+
         // Both heights of a step in the middle are written where each side is its own part.
         let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
         let step = Geometry::Line(vec![vec![c(-0.01, 0.0), a, a, b]]);
@@ -16230,6 +16246,31 @@ mod tests {
         let Output::Layer(out) = &clipped_loss.output else { panic!("a layer") };
         let heights: Vec<_> = out.features.rows().map(|row| row.zm().as_deref().and_then(Zm::z).map(|z| z[0])).collect();
         assert_eq!(heights, [Some(100.0), None, Some(102.0)]);
+
+        // Nor does it say any were dropped when it writes only features that had none (#6369).
+        let beside = poly_layer("mask", &[(10.005, 44.9, 10.015, 45.1)], &[]);
+        let clip_flat = Map(HashMap::from([("pts".to_string(), tall_pts.clone()), ("mask".to_string(), beside)]));
+        let clipped_flat = crate::run("clip", &clip_flat, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
+        let Output::Layer(out) = &clipped_flat.output else { panic!("a layer") };
+        assert!(out.features.len() == 1 && out.features.zm(0).is_none(), "the middle point alone");
+        assert!(zm_losses(&clipped_flat).is_empty(), "{:?}", clipped_flat.losses);
+
+        // A vertex given twice, once without a height, keeps the one it has.
+        let twice = vec![Coord::new(0.0, 0.0), Coord::new(0.5, 0.2), Coord::new(0.5, 0.2), Coord::new(1.0, 0.0)];
+        let mut line = Dataset::new("line", GeometryType::Polyline, Vec::new());
+        let zm = Zm::new(Some(vec![0.0, f64::NAN, 7.0, 10.0]), None).unwrap();
+        line.push_next_shape(Some(Shape::with_zm(Geometry::Line(vec![twice]), zm).unwrap()), Vec::new());
+        let around = poly_layer("mask", &[(-1.0, -1.0, 0.75, 1.0)], &[]);
+        let both = Map(HashMap::from([("line".to_string(), line), ("mask".to_string(), around)]));
+        for (tool, params) in
+            [("dissolve", serde_json::json!({"input": "line"})), ("clip", serde_json::json!({"input": "line", "clip": "mask"}))]
+        {
+            let made = crate::run(tool, &both, &params).unwrap();
+            let Output::Layer(out) = &made.output else { panic!("a layer") };
+            let zm = out.features.zm(0).unwrap();
+            assert_eq!(zm.z().unwrap().get(..2), Some(&[0.0, 7.0][..]), "{tool}");
+            assert!(zm_losses(&made).is_empty(), "{tool}: {:?}", made.losses);
+        }
 
         // Summarize Within (countPoints): polygons always read all rows despite selection, and are
         // written with their heights; XYZ points inside XY polygons do not trigger a false drop.

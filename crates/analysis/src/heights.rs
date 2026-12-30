@@ -330,8 +330,10 @@ impl<'a> RowValues<'a> {
         let (z, m) = self.lists;
         if z.is_some() || m.is_some() {
             let differ = |list: Option<&[f64]>, run: &Range<usize>| {
-                let mut values = list.and_then(|l| l.get(run.clone())).into_iter().flatten().filter(|v| v.is_finite());
-                values.next().is_some_and(|first| values.any(|v| v != first))
+                let values = list.and_then(|l| l.get(run.clone())).unwrap_or_default();
+                // An empty value differs from a real one, which may be the one not read.
+                let real = values.iter().find(|v| v.is_finite());
+                real.is_some_and(|real| values.iter().any(|v| v != real))
             };
             let repeated = &mut self.repeated;
             let mut start = 0usize;
