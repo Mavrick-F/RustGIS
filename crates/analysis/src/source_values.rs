@@ -110,19 +110,27 @@ struct Window<'a> {
     points: Option<&'a OutputPoints>,
 }
 
-/// Query the narrower of the two sorted coordinate ranges. In particular, an edge along
-/// a long horizontal or vertical boundary need not scan all the points along that boundary.
+/// A uniform grid whose occupied cells are packed in row order. Each entry also keeps its
+/// exact coordinate, so uneven bins and points on a bin boundary do not affect the answer.
 struct OutputPoints {
-    axes: [Vec<(f64, f64)>; 2],
+    points: Vec<GridPoint>,
+    extent: Extent,
+    side: u32,
     radius: f64,
 }
 
+struct GridPoint {
+    cell: u64,
+    at: Coord,
+}
+
 impl OutputPoints {
+    const BYTES_PER_POINT: usize = size_of::<GridPoint>();
+
     fn new(made: &Geometry, project: &impl Fn(Coord) -> Coord, radius: f64) -> Result<Self, RestoreError> {
-        let mut axes = [Vec::new(), Vec::new()];
-        for axis in &mut axes {
-            axis.try_reserve_exact(made.coord_count())?;
-        }
+        let count = made.coord_count();
+        let mut grid = Self { points: Vec::new(), extent: Extent::EMPTY, side: (count as f64).sqrt().ceil() as u32, radius };
+        grid.points.try_reserve_exact(count)?;
         parts(made, |part, _| {
             for (i, &c) in part.iter().enumerate() {
                 if i.is_multiple_of(4096) {
@@ -130,16 +138,39 @@ impl OutputPoints {
                 }
                 let at = project(c);
                 if at.is_finite() {
-                    axes[0].push((at.x, at.y));
-                    axes[1].push((at.y, at.x));
+                    grid.extent.expand(at);
+                    grid.points.push(GridPoint { cell: 0, at });
                 }
             }
             Ok::<_, RestoreError>(())
         })?;
-        for axis in &mut axes {
-            axis.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let (extent, side) = (grid.extent, grid.side);
+        if grid.points.len() > 16 {
+            for (i, point) in grid.points.iter_mut().enumerate() {
+                if i.is_multiple_of(4096) {
+                    crate::control::check()?;
+                }
+                let (x, y) = Self::cell(extent, side, point.at);
+                point.cell = Self::key(x, y);
+            }
+            grid.points.sort_unstable_by_key(|point| point.cell);
         }
-        Ok(Self { axes, radius })
+        crate::control::check()?;
+        Ok(grid)
+    }
+
+    fn cell(extent: Extent, side: u32, at: Coord) -> (u32, u32) {
+        let axis = |value: f64, min: f64, span: f64| {
+            if !span.is_finite() || span <= 0.0 {
+                return 0;
+            }
+            (((value - min) / span * f64::from(side)) as u32).min(side.saturating_sub(1))
+        };
+        (axis(at.x, extent.min_x, extent.width()), axis(at.y, extent.min_y, extent.height()))
+    }
+
+    fn key(x: u32, y: u32) -> u64 {
+        (u64::from(y) << 32) | u64::from(x)
     }
 
     fn reaches(&self, at: Coord, next: Coord) -> Result<bool, RestoreError> {
@@ -150,17 +181,46 @@ impl OutputPoints {
         // roundoff when doing those additions in the other order.
         let padding = self.radius + coordinate_roundoff(at).max(coordinate_roundoff(next)).max(4.0 * f64::EPSILON * self.radius);
         let edge = Extent::from_points(at, next).padded(0.0, padding);
-        let range = |axis: &[(f64, f64)], low, high| axis.partition_point(|p| p.0 < low)..axis.partition_point(|p| p.0 <= high);
-        let x = range(&self.axes[0], edge.min_x, edge.max_x);
-        let y = range(&self.axes[1], edge.min_y, edge.max_y);
-        let (points, low, high) =
-            if x.len() <= y.len() { (self.axes[0].get(x), edge.min_y, edge.max_y) } else { (self.axes[1].get(y), edge.min_x, edge.max_x) };
-        for (i, &(_, value)) in points.into_iter().flatten().enumerate() {
-            if i.is_multiple_of(4096) && i != 0 {
-                crate::control::check()?;
+        if !self.extent.intersects(&edge) {
+            return Ok(false);
+        }
+        let any = |points: &[GridPoint]| {
+            for (i, point) in points.iter().enumerate() {
+                if i != 0 && i.is_multiple_of(4096) {
+                    crate::control::check()?;
+                }
+                if edge.contains(point.at) {
+                    return Ok(true);
+                }
             }
-            if low <= value && value <= high {
-                return Ok(true);
+            Ok::<_, RestoreError>(false)
+        };
+        if self.points.len() <= 16 {
+            return any(&self.points);
+        }
+        let (left, bottom) = Self::cell(self.extent, self.side, Coord::new(edge.min_x, edge.min_y));
+        let (right, top) = Self::cell(self.extent, self.side, Coord::new(edge.max_x, edge.max_y));
+        let cells = (u64::from(right - left) + 1).saturating_mul(u64::from(top - bottom) + 1);
+        // For a broad extent, testing each point is cheaper than walking a large set of empty cells.
+        if cells >= self.points.len() as u64 {
+            return any(&self.points);
+        }
+        let mut visited = 0usize;
+        for y in bottom..=top {
+            for x in left..=right {
+                if visited != 0 && visited.is_multiple_of(4096) {
+                    crate::control::check()?;
+                }
+                visited += 1;
+                let key = Self::key(x, y);
+                let start = self.points.partition_point(|p| p.cell < key);
+                let Some(tail) = self.points.get(start..) else { continue };
+                let len = tail.partition_point(|p| p.cell == key);
+                if let Some(points) = tail.get(..len)
+                    && any(points)?
+                {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -756,8 +816,12 @@ impl Notices {
     ) -> Result<Option<Zm>, String> {
         // Try the point index whenever the full lookup would exceed scratch, or when
         // a much smaller result makes the point index cheap beside the source index.
-        let full_limit = rustgis_data::memory::thread_scratch() / SOURCE_VERTEX_BYTES;
-        let filter_edges = source_count > full_limit || source_count >= made.coord_count().saturating_mul(8).max(4096);
+        let available = rustgis_data::memory::thread_scratch();
+        let output = made.coord_count();
+        let point_bytes = output.saturating_mul(OutputPoints::BYTES_PER_POINT);
+        let fits_with_points = source_count <= available.saturating_sub(point_bytes) / SOURCE_VERTEX_BYTES;
+        let filter_edges =
+            source_count > available / SOURCE_VERTEX_BYTES || (fits_with_points && source_count >= output.saturating_mul(8).max(4096));
         let project = |c| if domain.is_some() { crate::convert::to_plane(c) } else { c };
         let window = RestoreWindow { filter_edges, ..RestoreWindow::default() };
         self.restore_with_domain(made, rows, (domain, window, None), project, "Dissolve")
@@ -878,7 +942,7 @@ impl Notices {
                 window
             } else {
                 let available = rustgis_data::memory::thread_scratch();
-                let point_bytes = made.coord_count().saturating_mul(2 * size_of::<(f64, f64)>());
+                let point_bytes = made.coord_count().saturating_mul(OutputPoints::BYTES_PER_POINT);
                 if filter_edges && point_bytes <= available / 8 {
                     points = Some(OutputPoints::new(made, &project, precision.search_radius(Coord::new(0.0, 0.0)))?);
                 }
@@ -1324,6 +1388,28 @@ mod tests {
                 assert_eq!(notices.conflicts, Some(count));
             }
         }
+    }
+
+    #[test]
+    fn dissolve_grid_handles_clustered_points_and_very_long_edges() {
+        let c = Coord::new;
+        let mut cluster = (0..5_000).map(|i| c(f64::from(i) * 1e-8, 1.0)).collect::<Vec<_>>();
+        cluster.extend([c(-1e9, -1e9), c(1e9, 1e9)]);
+        let made = Geometry::MultiPoint(cluster);
+        let grid = OutputPoints::new(&made, &std::convert::identity, 1e-10).unwrap();
+        assert!(grid.reaches(c(0.0, 1.0), c(5e-8, 1.0)).unwrap());
+        assert!(!grid.reaches(c(0.0, 0.99), c(5e-8, 0.99)).unwrap());
+        assert!(grid.reaches(c(-1e9, 1.0), c(1e9, 1.0)).unwrap());
+        assert!(!grid.reaches(c(-1e9, -0.5), c(1e9, -0.25)).unwrap());
+
+        // A long diagonal whose box contains the cluster finds a point without walking
+        // a huge number of cells. A broad empty box still checks Cancel while scanning.
+        assert!(grid.reaches(c(-1e9, -0.5), c(1e9, 1.5)).unwrap());
+        let control = crate::control::Control::cancelled_at_look(1);
+        let _installed = crate::control::install(Some(control));
+        assert!(
+            matches!(grid.reaches(c(-5e8, -5e8), c(5e8, -0.5)), Err(RestoreError::Failed(error)) if error == crate::control::CANCELLED)
+        );
     }
 
     #[test]
