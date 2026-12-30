@@ -28,12 +28,14 @@
 //! work charge, has finite coordinates on a grid i_overlay can represent, and its memory is asked
 //! of the browser before it runs. Natively a panic is caught, and the feature is left as it was.
 
+use crate::extent_index::ExtentIndex;
 use crate::validity::{self, At, Checked, Code, Limit, Problem, Room};
 use geo::orient::{Direction, Orient};
-use geo::{Area, Euclidean, Length};
+use geo::{Area, BoundingRect, Euclidean, Length};
 pub(crate) use rustgis_data::overlay::grid_step;
 use rustgis_data::overlay::{FillRule, OpType, Overlay};
 use rustgis_data::{Coord, Geometry};
+use rustgis_geom::Extent;
 
 /// Work per vertex the overlay takes in or makes, against the same bound as a check
 /// ([`validity::MAX_WORK`]): at 25, up to 2 million vertices a feature, as Buffer allows.
@@ -450,8 +452,17 @@ fn polygon(
         Ok(c) => c,
         Err(limit) => return Outcome::Kept(kept_for(limit)),
     };
+    // The holes not inside their exterior ring, in order too.
+    let outside = second.problems.iter().filter_map(|p| match p {
+        Problem::HoleOutsideShell { at: At::Ring(p, r) } => Some((*p, *r)),
+        _ => None,
+    });
+    let outside = match room.collect(outside.clone().count(), outside) {
+        Ok(o) => o,
+        Err(limit) => return Outcome::Kept(kept_for(limit)),
+    };
     let rebuilt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match rule {
-        Rule::ShellsMinusHoles => by_area(parts, &crossing, room),
+        Rule::ShellsMinusHoles => by_area(parts, &crossing, &outside, room),
         Rule::EvenOdd => by_parity(parts, &crossing, room),
     }));
     let Rebuilt { polys: made, no_area, narrow, gone, found, duplicates } = match rebuilt {
@@ -877,6 +888,47 @@ fn unrelated_hole_codes(shell: &geo::MultiPolygon<f64>, cut: &geo::MultiPolygon<
     }
 }
 
+/// Adds to `gone` the holes that share no area with `shell`, of those `may_be` picks: `cut` is the
+/// holes' areas, each piece with the hole it was made from, those of one hole together.
+fn holes_apart(
+    shell: &geo::MultiPolygon<f64>,
+    (cut, cut_from): (&[geo::Polygon<f64>], &[(usize, usize)]),
+    may_be: impl Fn((usize, usize)) -> bool,
+    gone: &mut Vec<(usize, usize)>,
+    room: Room,
+) -> Result<(), Kept> {
+    let picked = || cut.iter().zip(cut_from).filter(|(_, at)| may_be(**at));
+    let count = picked().count();
+    if count == 0 {
+        return Ok(());
+    }
+    let pieces = room.collect(count, picked().map(|(piece, _)| piece.clone())).map_err(kept_for)?;
+    let from = room.collect(count, picked().map(|(_, at)| *at)).map_err(kept_for)?;
+    let pieces = geo::MultiPolygon::new(pieces);
+    // One overlay for all of them: most often none shares any.
+    let shared = combine(&pieces, shell, OpType::Intersection, FillRule::NonZero)?;
+    let extent =
+        |p: &geo::Polygon<f64>| p.bounding_rect().map_or(Extent::EMPTY, |b| Extent::new(b.min().x, b.min().y, b.max().x, b.max().y));
+    let index = ExtentIndex::new(shared.0.iter().map(extent));
+    let mut start = 0usize;
+    for hole in from.chunk_by(|a, b| a == b) {
+        let own = pieces.0.get(start..start.saturating_add(hole.len())).unwrap_or_default();
+        start = start.saturating_add(hole.len());
+        // What is shared where a hole's box is may be another hole's.
+        let shares = own.iter().any(|piece| {
+            index.any_candidate(&extent(piece), |i| {
+                let both = shared.0.get(i).map(|other| combine(piece, other, OpType::Intersection, FillRule::NonZero));
+                both.is_some_and(|both| both.map_or(true, |both| !both.0.is_empty()))
+            })
+        });
+        if let (false, Some(&at)) = (shares, hole.first()) {
+            room.grow(gone).map_err(kept_for)?;
+            gone.push(at);
+        }
+    }
+    Ok(())
+}
+
 /// What [`distinct_rings`] keeps of a polygon's rings.
 struct Distinct {
     /// The rings to combine, by part and then ring.
@@ -1119,14 +1171,14 @@ fn least_rotation(s: &[(u64, u64)], room: Room) -> Result<usize, Limit> {
 
 /// The rebuild by area (see the module doc) of `parts`, closed rings each with 3 distinct points
 /// or more, of which those in `crossing` (part, ring; sorted) cross, touch or run back over
-/// themselves. The rings of the result, how many rings and parts were left without area, how many
+/// themselves, and the holes in `outside` (sorted too) aren't inside their exterior ring. The rings of the result, how many rings and parts were left without area, how many
 /// holes and parts were dropped as narrower, in any direction, than a step of the grid of the
 /// overlay that takes them out or merges them, and what it found: [`Code::HoleOutsideShell`] when some of the holes of a
 /// part with such a ring lie outside its exterior ring's area, [`Code::RingsIntersect`] when holes
 /// of such a part merged, and [`Code::PartsOverlap`] when parts merged, which each union tells by
 /// making fewer polygons than it was given (pieces that only touch at points stay apart; the narrow
 /// ones are dropped first, so their vanishing isn't taken for a merge).
-fn by_area(parts: &[Vec<Vec<Coord>>], crossing: &[(usize, usize)], room: Room) -> Result<Rebuilt, Kept> {
+fn by_area(parts: &[Vec<Vec<Coord>>], crossing: &[(usize, usize)], outside: &[(usize, usize)], room: Room) -> Result<Rebuilt, Kept> {
     let empty = geo::MultiPolygon::<f64>::new(vec![]);
     let area = |ring: &Vec<Coord>, at: (usize, usize)| ring_area(ring, at, crossing, room);
     let mut all: Vec<geo::Polygon<f64>> = Vec::new();
@@ -1164,6 +1216,9 @@ fn by_area(parts: &[Vec<Vec<Coord>>], crossing: &[(usize, usize)], room: Room) -
                 cut_from.push(at);
             }
         }
+        // The difference below takes a hole that lies wholly outside away without a trace.
+        let related = (0..rings.len()).all(|r| crossing.binary_search(&(p, r)).is_err());
+        holes_apart(&shell, (&cut, &cut_from), |at| !related || outside.binary_search(&at).is_ok(), &mut gone, room)?;
         // Holes narrower than a step of the grid the difference below rounds to, in any direction,
         // are dropped first.
         if !cut.is_empty() {
@@ -1175,7 +1230,6 @@ fn by_area(parts: &[Vec<Vec<Coord>>], crossing: &[(usize, usize)], room: Room) -
         } else {
             // The holes' areas, each wound the same way, make their union under non-zero winding.
             let cut = geo::MultiPolygon::new(cut);
-            let related = (0..rings.len()).all(|r| crossing.binary_search(&(p, r)).is_err());
             if !related {
                 unrelated_hole_codes(&shell, &cut, &mut found);
             }

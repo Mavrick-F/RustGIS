@@ -528,13 +528,12 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             let mut values = BTreeMap::<_, Vec<[f64; 2]>>::new();
             let mut said = crate::heights::Between::default();
             let mut conflicts = 0usize;
-            // The last row's heights and measures: finding them looks through every one, and a
-            // long line has as many segments.
-            let mut held = None;
+            let mut rows = crate::heights::RowValues::new(net.ds);
             for i in range.clone() {
                 crate::control::check()?;
                 if let Some(sg) = graph.segment(i) {
-                    let source = graph.source_vertices(i).map(|vertices| (vertices, crate::heights::lists_of(net.ds, sg.row, &mut held)));
+                    let source =
+                        graph.source_vertices(i).map(|vertices| Ok::<_, String>((vertices, rows.of(sg.row, TOOL)?))).transpose()?;
                     let mut stops = vec![(sg.from, search.cost(sg.a), search.source(sg.a))];
                     stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, f)| (at, 0.0, Some(f))));
                     // Facilities at one place: the first of them (in layer order, which the sort keeps) has it.
@@ -567,8 +566,9 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                                 };
                                 let ta = if stop == 0 { 0.0 } else { fraction(la)? };
                                 let tb = if stop + 2 == stops.len() { 1.0 } else { fraction(lb)? };
-                                let read = |share, said: &mut crate::heights::Between| {
+                                let mut read = |share, said: &mut crate::heights::Between| {
                                     let t = share_between(ta, tb, share);
+                                    rows.read(vertices, t);
                                     crate::heights::between_lists(lists, vertices, t, said).ok_or_else(|| crate::heights::misplaced(TOOL))
                                 };
                                 let mut repeated = crate::heights::Between::default();
@@ -598,7 +598,7 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                 }
                 crate::control::advance(1);
             }
-            Ok::<_, String>((local, values, said, conflicts))
+            Ok::<_, String>((local, values, said, (conflicts, rows.lost())))
         },
     )?;
     crate::control::finish();
@@ -631,8 +631,9 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             .collect()
     };
     let mut said = crate::heights::Between::default();
-    let mut conflicts = 0usize;
-    for (local, mut values, notes, disputed) in chunk_maps {
+    let (mut conflicts, mut repeats) = (0usize, 0usize);
+    for (local, mut values, notes, (disputed, lost)) in chunk_maps {
+        repeats += lost;
         said.interpolated += notes.interpolated;
         said.missing += notes.missing;
         conflicts += disputed;
@@ -671,11 +672,11 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
         facilities.len()
     )];
     net.losses.extend(crate::heights::Between { missing: 0, ..said }.loss(TOOL));
-    if said.missing > 0 || conflicts > 0 {
+    if said.missing > 0 || conflicts > 0 || repeats > 0 {
         let missing =
             (said.missing > 0).then(|| format!("{} point(s) lack a height or measure because an endpoint has none", said.missing));
         let joins = (conflicts > 0).then(|| format!("{conflicts} joins keep the first of different values"));
-        let details = missing.into_iter().chain(joins).collect::<Vec<_>>().join(", and ");
+        let details = missing.into_iter().chain(joins).chain(crate::heights::repeats_text(repeats)).collect::<Vec<_>>().join(", and ");
         net.losses
             .push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedZm, text: format!("{TOOL}: {details}") });
     }

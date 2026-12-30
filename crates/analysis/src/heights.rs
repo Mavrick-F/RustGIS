@@ -3,6 +3,7 @@
 //! A tool leaves a value missing wherever its source gives none.
 use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::{Coord, Dataset, Geometry, RowRef, Shape, Value, Zm};
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 /// What each tool that writes features made of its input's geometry does with their heights and
@@ -297,18 +298,104 @@ impl Between {
 /// A row's heights and measures as two lists, read in place.
 pub(crate) type Lists<'a> = (Option<&'a [f64]>, Option<&'a [f64]>);
 
-/// The heights and measures of a row, from `held` when it was the last asked for: finding them
-/// looks through every one, so a pass over a row's segments does it once
-/// ([`rustgis_data::RowRef::zm_lists`]).
-pub(crate) fn lists_of<'a>(ds: &'a Dataset, row: usize, held: &mut Option<(usize, Lists<'a>)>) -> Lists<'a> {
-    match held {
-        Some((of, lists)) if *of == row => *lists,
-        _ => {
-            let lists = ds.features.row(row).map_or((None, None), |f| f.zm_lists());
-            *held = Some((row, lists));
-            lists
+/// The heights and measures of the rows a pass over their segments reads, a row at a time: finding
+/// them looks through every one ([`rustgis_data::RowRef::zm_lists`]). Counts the places a row's
+/// line repeats, with a value that differs, of which the pass read some values and not others.
+pub(crate) struct RowValues<'a> {
+    ds: &'a Dataset,
+    row: Option<usize>,
+    lists: Lists<'a>,
+    /// The runs of the row's vertices at one place whose values differ, in order.
+    repeated: Vec<Range<usize>>,
+    /// The vertices read of those runs.
+    read: BTreeSet<usize>,
+    lost: usize,
+}
+
+impl<'a> RowValues<'a> {
+    pub(crate) fn new(ds: &'a Dataset) -> Self {
+        Self { ds, row: None, lists: (None, None), repeated: Vec::new(), read: BTreeSet::new(), lost: 0 }
+    }
+
+    /// The lists of `row`, from the last call when it was for the same row.
+    pub(crate) fn of(&mut self, row: usize, tool: &str) -> Result<Lists<'a>, String> {
+        if self.row == Some(row) {
+            return Ok(self.lists);
+        }
+        self.finish();
+        self.repeated.clear();
+        self.row = None;
+        let Some(f) = self.ds.features.row(row) else { return Ok((None, None)) };
+        self.lists = f.zm_lists();
+        let (z, m) = self.lists;
+        if z.is_some() || m.is_some() {
+            let differ = |list: Option<&[f64]>, run: &Range<usize>| {
+                let mut values = list.and_then(|l| l.get(run.clone())).into_iter().flatten().filter(|v| v.is_finite());
+                values.next().is_some_and(|first| values.any(|v| v != first))
+            };
+            let repeated = &mut self.repeated;
+            let mut start = 0usize;
+            f.try_for_each_part(|part| {
+                for run in part.chunk_by(|a, b| a == b) {
+                    crate::control::check()?;
+                    let at = start..start.saturating_add(run.len());
+                    start = at.end;
+                    if run.len() > 1 && (differ(z, &at) || differ(m, &at)) {
+                        repeated.try_reserve(1).map_err(|e| no_memory(tool, &e))?;
+                        repeated.push(at);
+                    }
+                }
+                Ok::<_, String>(())
+            })?;
+        }
+        self.row = Some(row);
+        Ok(self.lists)
+    }
+
+    /// Says that the value `t` of the way between two of the row's vertices was read
+    /// ([`between_lists`]): at an end, that vertex's.
+    pub(crate) fn read(&mut self, ends: [usize; 2], t: f64) {
+        let vertex = match ends {
+            [first, _] if t <= 0.0 => first,
+            [_, last] if t >= 1.0 => last,
+            _ => return,
+        };
+        let after = self.repeated.partition_point(|run| run.start <= vertex);
+        if after.checked_sub(1).and_then(|i| self.repeated.get(i)).is_some_and(|run| run.contains(&vertex)) {
+            self.read.insert(vertex);
         }
     }
+
+    /// Ends what was read of the row: a pass that reads it again starts anew.
+    pub(crate) fn finish(&mut self) {
+        if self.read.is_empty() {
+            return;
+        }
+        let (z, m) = self.lists;
+        for run in &self.repeated {
+            if self.read.range(run.clone()).next().is_none() {
+                continue;
+            }
+            let lost = [z, m].into_iter().flatten().any(|list| {
+                // Adding 0 makes both zeros one.
+                let kept: HashSet<u64> = self.read.range(run.clone()).filter_map(|&v| list.get(v)).map(|v| (v + 0.0).to_bits()).collect();
+                list.get(run.clone()).into_iter().flatten().any(|v| v.is_finite() && !kept.contains(&(v + 0.0).to_bits()))
+            });
+            self.lost += usize::from(lost);
+        }
+        self.read.clear();
+    }
+
+    /// The places that lost a value, over every row read.
+    pub(crate) fn lost(mut self) -> usize {
+        self.finish();
+        self.lost
+    }
+}
+
+/// The part of a tool's notice for the places [`RowValues`] counted.
+pub(crate) fn repeats_text(lost: usize) -> Option<String> {
+    (lost > 0).then(|| format!("{lost} point(s) lost a height or measure where coincident source values disagreed"))
 }
 
 /// The height and measure `t` of the way (0 to 1) from the first to the second of two vertices of

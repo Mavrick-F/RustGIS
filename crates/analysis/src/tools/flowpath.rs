@@ -157,11 +157,17 @@ impl Profile {
         Some(Row { kind, line, along: [a, b], length: b - a, up, dn, bridged: dn_bridged || up_bridged })
     }
 
-    fn values_of(&self, zm: &Zm, row: &Row, said: &mut crate::heights::Between) -> Result<Zm, String> {
+    fn values_of(
+        &self,
+        zm: &Zm,
+        row: &Row,
+        said: &mut crate::heights::Between,
+        source: &mut crate::heights::RowValues<'_>,
+    ) -> Result<Zm, String> {
         const TOOL: &str = "Flowpath Characteristics";
         let [a, b] = row.along;
         let index = |i| if self.reversed { self.pts.len() - 1 - i } else { i };
-        let end = |x: f64, said: &mut crate::heights::Between| -> Result<[f64; 2], String> {
+        let mut end = |x: f64, said: &mut crate::heights::Between| -> Result<[f64; 2], String> {
             let after = self.dist.partition_point(|d| *d <= x);
             let j = after.checked_sub(1).ok_or_else(|| crate::heights::misplaced(TOOL))?;
             let start = *self.dist.get(j).ok_or_else(|| crate::heights::misplaced(TOOL))?;
@@ -169,6 +175,7 @@ impl Profile {
                 Some(&next) if next > start => (after, (x - start) / (next - start)),
                 _ => (j, 0.0),
             };
+            source.read([index(j), index(next)], fraction);
             crate::heights::between_values(zm, [index(j), index(next)], fraction, said).ok_or_else(|| crate::heights::misplaced(TOOL))
         };
         let start = end(a, said)?;
@@ -182,6 +189,7 @@ impl Profile {
                 crate::control::check()?;
             }
             let i = index(i);
+            source.read([i, i], 0.0);
             taken.take(Some(zm), i..i + 1, false, TOOL)?;
         }
         taken.take_values(finish, TOOL)?;
@@ -406,12 +414,14 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             let source = ds.features.row(i);
             let profile = source.and_then(|f| f.geometry()).and_then(|g| Profile::new(&g, r, *band));
             let mut said = crate::heights::Between::default();
+            let mut kept = crate::heights::RowValues::new(ds);
+            kept.of(i, "Flowpath Characteristics")?;
             let (rows, values) = match profile {
                 Some(profile) => {
                     let rows = profile.rows(basins.as_ref(), &mut tally);
                     let values = source
                         .and_then(|f| f.zm())
-                        .map(|zm| rows.iter().map(|row| profile.values_of(&zm, row, &mut said)).collect::<Result<Vec<_>, _>>())
+                        .map(|zm| rows.iter().map(|row| profile.values_of(&zm, row, &mut said, &mut kept)).collect::<Result<Vec<_>, _>>())
                         .transpose()?;
                     (rows, values)
                 }
@@ -420,7 +430,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                     (Vec::new(), None)
                 }
             };
-            Ok::<_, String>((i, rows, values, tally, said))
+            Ok::<_, String>((i, rows, values, tally, (said, kept.lost())))
         },
     )?;
     crate::control::finish();
@@ -437,8 +447,9 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut total = Tally::default();
     let (mut flowpaths, mut written) = (0usize, 0usize);
     let mut ordinates = crate::heights::Between::default();
-    let mut without_output = 0usize;
-    for (i, rows, values, t, said) in measured {
+    let (mut without_output, mut repeats) = (0usize, 0usize);
+    for (i, rows, values, t, (said, lost)) in measured {
+        repeats += lost;
         without_output += usize::from(rows.is_empty() && ds.features.row(i).is_some_and(|row| row.has_zm()));
         ordinates.interpolated += said.interpolated;
         ordinates.missing += said.missing;
@@ -468,11 +479,11 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
     let mut losses: Vec<_> = crate::heights::Between { missing: 0, ..ordinates }.loss("Flowpath Characteristics").into_iter().collect();
-    if ordinates.missing > 0 || without_output > 0 {
+    if ordinates.missing > 0 || without_output > 0 || repeats > 0 {
         let missing = (ordinates.missing > 0)
             .then(|| format!("{} point(s) lack a height or measure because an endpoint has none", ordinates.missing));
         let removed = (without_output > 0).then(|| format!("{without_output} flowpath(s) with Z or M values had no usable segments"));
-        let text = missing.into_iter().chain(removed).collect::<Vec<_>>().join("; ");
+        let text = missing.into_iter().chain(removed).chain(crate::heights::repeats_text(repeats)).collect::<Vec<_>>().join("; ");
         losses.push(LossMessage { code: LossCode::DroppedZm, text: format!("Flowpath Characteristics: {text}") });
     }
     let mut lost = |count: usize, text: String| {

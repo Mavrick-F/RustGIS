@@ -15282,6 +15282,101 @@ mod tests {
         }
     }
 
+    /// A hole Repair takes away as it lies wholly outside its exterior ring has its values counted;
+    /// one that shares some of it, or lies inside, leaves its own on the result.
+    #[test]
+    fn repair_counts_the_values_of_a_hole_outside_its_shell() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+        let square = |x: f64, y: f64, s: f64| vec![c(x, y), c(x + s, y), c(x + s, y + s), c(x, y + s), c(x, y)];
+        let shell = || square(0.0, 0.0, 10.0);
+        let bowtie = || vec![c(0.0, 0.0), c(10.0, 10.0), c(10.0, 0.0), c(0.0, 10.0), c(0.0, 0.0)];
+        // Within the box of an exterior ring like an L, and outside it.
+        let bent = vec![c(0.0, 0.0), c(10.0, 0.0), c(10.0, 2.0), c(2.0, 2.0), c(2.0, 10.0), c(0.0, 10.0), c(0.0, 0.0)];
+        for (name, rings, lost) in [
+            ("outside", vec![shell(), square(20.0, 0.0, 2.0)], 5),
+            ("touching from outside", vec![shell(), square(10.0, 3.0, 2.0)], 5),
+            ("in the notch of an L", vec![bent, square(5.0, 5.0, 2.0)], 5),
+            (
+                "one outside, one across the edge, one inside",
+                vec![shell(), square(20.0, 0.0, 2.0), square(9.0, 3.0, 2.0), square(3.0, 3.0, 2.0)],
+                5,
+            ),
+            ("two outside of three", vec![shell(), square(20.0, 0.0, 2.0), square(3.0, 3.0, 2.0), square(30.0, 0.0, 2.0)], 10),
+            ("across the edge", vec![shell(), square(9.0, 3.0, 2.0)], 0),
+            ("in the notch of a bow-tie", vec![bowtie(), square(4.5, 0.5, 1.0)], 5),
+            ("inside a bow-tie", vec![bowtie(), square(8.0, 4.0, 1.0)], 0),
+        ] {
+            for valued in [true, false] {
+                let z =
+                    rings.iter().enumerate().flat_map(|(r, ring)| ring.iter().map(move |_| if r == 0 || valued { 1.0 } else { f64::NAN }));
+                let zm = Zm::new(Some(z.collect()), None).unwrap();
+                let mut input = Dataset::new("polys", GeometryType::Polygon, vec![]);
+                input.push_next_shape(Some(Shape::with_zm(Geometry::Polygon(vec![rings.clone()]), zm).unwrap()), vec![]);
+                let input = Map(HashMap::from([("polys".into(), input)]));
+                let result = crate::run("repairGeometry", &input, &serde_json::json!({"input": "polys"})).unwrap();
+                let said = result.losses.iter().filter(|l| l.code == LossCode::DroppedZm && l.text.contains("discarded polygon rings"));
+                let said = said.map(|l| l.text.as_str()).collect::<Vec<_>>();
+                if valued && lost > 0 {
+                    let want =
+                        format!("Repair Geometry: {lost} source vertex position(s) lost a height or measure with discarded polygon rings");
+                    assert_eq!(said, [want], "{name}");
+                } else {
+                    assert!(said.is_empty(), "{name}, valued {valued}: {said:?}");
+                }
+            }
+        }
+    }
+
+    /// A line that passes a place twice in a row, with two heights there, is said to lose the one
+    /// its network result doesn't have, and nothing when both are the same or both are written.
+    #[test]
+    fn network_tools_count_a_value_lost_at_a_repeated_vertex() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+        let (a, b) = (c(0.0, 0.0), c(0.01, 0.0));
+        let nan = f64::NAN;
+        for (line, z, lost) in [
+            (vec![a, a, b], vec![10.0, 20.0, 20.0], 1),
+            (vec![b, a, a], vec![20.0, 20.0, 10.0], 1),
+            (vec![a, a, b], vec![20.0, 20.0, 20.0], 0),
+            (vec![a, a, b], vec![nan, 20.0, 20.0], 0),
+            (vec![a, a, a, b, b], vec![10.0, 15.0, 20.0, 20.0, 30.0], 2),
+        ] {
+            let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+            lines.push_next_shape(
+                Some(Shape::with_zm(Geometry::Line(vec![line]), Zm::new(Some(z.clone()), None).unwrap()).unwrap()),
+                vec![],
+            );
+            let mut at = Dataset::new("at", GeometryType::Point, vec![]);
+            at.push_next(Some(Geometry::Point(a)), vec![]);
+            let input = Map(HashMap::from([("lines".into(), lines), ("at".into(), at)]));
+            for (tool, p) in [
+                ("serviceArea", serde_json::json!({"network": "lines", "facilities": "at", "breaks": [5.0], "units": "Kilometers"})),
+                ("traceNetwork", serde_json::json!({"network": "lines", "starts": "at", "direction": "connected"})),
+            ] {
+                let result = crate::run(tool, &input, &p).unwrap();
+                let said = result.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.as_str()).collect::<Vec<_>>();
+                if lost > 0 {
+                    let want = format!("{lost} point(s) lost a height or measure where coincident source values disagreed");
+                    assert!(matches!(&said[..], [text] if text.contains(&want)), "{tool} {z:?}: {said:?}");
+                } else {
+                    assert!(said.is_empty(), "{tool} {z:?}: {said:?}");
+                }
+            }
+        }
+        // Both heights of a step in the middle are written where each side is its own part.
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        let step = Geometry::Line(vec![vec![c(-0.01, 0.0), a, a, b]]);
+        lines.push_next_shape(Some(Shape::with_zm(step, Zm::new(Some(vec![1.0, 1.0, 9.0, 9.0]), None).unwrap()).unwrap()), vec![]);
+        let mut at = Dataset::new("at", GeometryType::Point, vec![]);
+        at.push_next(Some(Geometry::Point(a)), vec![]);
+        let input = Map(HashMap::from([("lines".into(), lines), ("at".into(), at)]));
+        let p = serde_json::json!({"network": "lines", "starts": "at", "direction": "connected"});
+        let result = crate::run("traceNetwork", &input, &p).unwrap();
+        assert!(result.losses.iter().all(|l| l.code != LossCode::DroppedZm), "{:?}", result.losses);
+    }
+
     #[test]
     fn trace_counts_an_ordinate_absent_from_a_valued_line() {
         use rustgis_data::loss::LossCode;

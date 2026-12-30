@@ -600,8 +600,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     let trace = Trace::build(&net.graph, &starts, barriers, p)?;
     let mut scratch = CycleScratch::default();
     let mut said = crate::heights::Between::default();
-    // The last row's heights and measures, which its next span reads too.
-    let mut held_values = None;
+    let mut sources = crate::heights::RowValues::new(ds);
     begin(groups.len());
     for (index, group) in groups.enumerate() {
         check()?;
@@ -712,13 +711,15 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
                 let source = trace
                     .sources
                     .get(&span.edge)
-                    .map(|segment| (segment, crate::heights::lists_of(ds, edge.row, &mut held_values)))
+                    .map(|segment| Ok::<_, String>((segment, sources.of(edge.row, TOOL)?)))
+                    .transpose()?
                     .filter(|(_, (z, m))| z.is_some() || m.is_some());
                 for t in [span.lo, span.hi] {
                     if let Some((segment, lists)) = source {
                         let (vertices, [lo, hi]) = *segment;
                         let fraction = lo + t * (hi - lo);
                         let missing_before = said.missing;
+                        sources.read(vertices, fraction);
                         let values = crate::heights::between_lists(lists, vertices, fraction, &mut said)
                             .ok_or_else(|| crate::heights::misplaced(TOOL))?;
                         let absent = (z && lists.0.is_none()) || (m && lists.1.is_none());
@@ -733,6 +734,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             }
             parts.push(part.to_vec());
         }
+        sources.finish();
         if rows.is_empty() {
             if filtered {
                 excluded += 1;
@@ -785,10 +787,12 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
         net.notes.push(format!("{TOOL}: detected {cycles} cycle back edge(s) across traces"));
     }
     net.losses.extend(crate::heights::Between { missing: 0, ..said }.loss(TOOL));
-    if said.missing > 0 {
+    let missing = (said.missing > 0).then(|| format!("{} point(s) lack a height or measure because an endpoint has none", said.missing));
+    let details = missing.into_iter().chain(crate::heights::repeats_text(sources.lost())).collect::<Vec<_>>();
+    if !details.is_empty() {
         net.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedZm,
-            text: format!("{TOOL}: {} point(s) lack a height or measure because an endpoint has none", said.missing),
+            text: format!("{TOOL}: {}", details.join(", and ")),
         });
     }
     let output = if selection { Output::Selection { layer: net.ds.name.clone(), rows: selected } } else { Output::Layer(out) };
