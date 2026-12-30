@@ -1054,6 +1054,46 @@ fn dissolve_with_many_interior_edges_keeps_the_outer_values_in_small_scratch() {
 }
 
 #[test]
+fn excessive_separate_boxes_finish_flat_and_mixed_boxes_keep_the_values_that_fit() {
+    let c = Coord::new;
+    let mut flat = layer(GeometryType::Polygon);
+    let mut valued = layer(GeometryType::Polygon);
+    let mut mixed = layer(GeometryType::Polygon);
+    for i in 0..32 {
+        let x = f64::from(i) * 0.02;
+        let origin = c(x, 0.0);
+        let ring = vec![origin, c(x + 0.01, 0.0), c(x + 0.01, 0.01), c(x, 0.01), origin];
+        let shape = Geometry::Polygon(vec![vec![ring]]);
+        flat.ds.push_next(Some(shape.clone()), vec![Value::Null]);
+        tall(&mut valued, shape.clone(), &[1.0; 5], Some(&[2.0; 5]));
+        if i == 0 {
+            tall(&mut mixed, shape, &[1.0; 5], Some(&[2.0; 5]));
+        } else {
+            mixed.ds.push_next(Some(shape), vec![Value::Null]);
+        }
+    }
+    let scratch = 40 * 1024;
+    let expected = dataset(run("dissolve", &flat));
+    let result = rustgis_data::threads::within_share(1, scratch, || run("dissolve", &valued));
+    let drops = zm_losses(&result);
+    assert!(
+        matches!(&drops[..], [(LossCode::DroppedZm, line)] if line.contains("1 feature(s)") && line.contains("memory planned")),
+        "{drops:?}"
+    );
+    let limited = dataset(result);
+    assert_eq!(limited.features.geometry(0), expected.features.geometry(0));
+    assert!(limited.features.zm(0).is_none());
+
+    let result = rustgis_data::threads::within_share(1, scratch, || run("dissolve", &mixed));
+    assert!(!zm_losses(&result).iter().any(|(_, line)| line.contains("memory planned")));
+    let mixed = dataset(result);
+    assert_eq!(mixed.features.geometry(0), expected.features.geometry(0));
+    let values = mixed.features.zm(0).unwrap();
+    assert_eq!(values.z().unwrap().iter().filter(|&&z| z == 1.0).count(), 5);
+    assert_eq!(values.m().unwrap().iter().filter(|&&m| m == 2.0).count(), 5);
+}
+
+#[test]
 fn intersect_finishes_when_ordinate_restoration_exceeds_scratch() {
     let layers = OverlayLayers(overlay_square(0.0, 0.0, [Some(0.0), Some(-2.0)], None), overlay_square(2.0, 1.0, [None; 2], None));
     let flat = OverlayLayers(overlay_square(0.0, 0.0, [None; 2], None), layers.1.clone());
