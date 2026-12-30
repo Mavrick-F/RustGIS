@@ -15342,12 +15342,13 @@ mod tests {
             (vec![a, a, b], vec![20.0, 20.0, 20.0], 0),
             (vec![a, a, b], vec![nan, 20.0, 20.0], 0),
             (vec![a, a, a, b, b], vec![10.0, 15.0, 20.0, 20.0, 30.0], 2),
+            (vec![a, a, b], vec![10.0, nan, nan], 1),
+            (vec![a, a, b], vec![nan, nan, nan], 0),
         ] {
+            // A measure everywhere, so the result has values even where it has no height.
+            let zm = Zm::new(Some(z.clone()), Some(vec![5.0; z.len()])).unwrap();
             let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
-            lines.push_next_shape(
-                Some(Shape::with_zm(Geometry::Line(vec![line]), Zm::new(Some(z.clone()), None).unwrap()).unwrap()),
-                vec![],
-            );
+            lines.push_next_shape(Some(Shape::with_zm(Geometry::Line(vec![line]), zm).unwrap()), vec![]);
             let mut at = Dataset::new("at", GeometryType::Point, vec![]);
             at.push_next(Some(Geometry::Point(a)), vec![]);
             let input = Map(HashMap::from([("lines".into(), lines), ("at".into(), at)]));
@@ -15399,6 +15400,34 @@ mod tests {
         let values = out.features.zm(0).unwrap();
         assert_eq!(values.z().unwrap().iter().filter(|v| v.is_nan()).count(), 2);
         assert_eq!(values.m().unwrap().iter().filter(|v| v.is_nan()).count(), 2);
+    }
+
+    /// A network's heights elsewhere are no loss of lines reached that have none; Service Area
+    /// polygons still say so.
+    #[test]
+    fn a_network_tool_that_reaches_only_flat_lines_gives_no_loss() {
+        use rustgis_data::loss::LossCode;
+
+        let c = Coord::new;
+        let mut starts = Dataset::new("starts", GeometryType::Point, vec![]);
+        starts.push_next(Some(Geometry::Point(c(0.0, 0.0))), vec![]);
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        lines.push_next(Some(Geometry::Line(vec![vec![c(0.0, 0.0), c(0.001, 0.0)]])), vec![]);
+        let apart = Geometry::Line(vec![vec![c(0.5, 0.5), c(0.501, 0.5)]]);
+        lines.push_next_shape(Some(Shape::with_zm(apart, Zm::new(Some(vec![3.0, 4.0]), None).unwrap()).unwrap()), vec![]);
+        let inputs = Map(HashMap::from([("lines".into(), lines), ("starts".into(), starts)]));
+        let area =
+            |output| serde_json::json!({"network":"lines","facilities":"starts","breaks":[0.2],"units":"Kilometers","outputType":output});
+        for (tool, p, said) in [
+            ("traceNetwork", serde_json::json!({"network":"lines","starts":"starts","direction":"connected"}), 0),
+            ("serviceArea", area("Lines"), 0),
+            ("serviceArea", area("Polygons"), 1),
+        ] {
+            let result = crate::run(tool, &inputs, &p).unwrap();
+            let Output::Layer(layer) = &result.output else { panic!("a vector layer") };
+            assert!(layer.features.rows().any(|row| row.has_geometry()), "{tool}");
+            assert_eq!(result.losses.iter().filter(|l| l.code == LossCode::DroppedZm).count(), said, "{tool} {p}: {:?}", result.losses);
+        }
     }
 
     #[test]
