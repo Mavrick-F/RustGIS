@@ -542,8 +542,7 @@ fn arcgis_fields_alias_hidden_and_format() {
     assert_eq!(out["notes"], json!([]));
     let d = &s.map().layer_by_name("Towns").unwrap().dataset;
     assert_eq!(d.fields[d.field_index("name").unwrap()].alias.as_deref(), Some("Place"));
-    l["featureTable"]["fieldDescriptions"] =
-        json!([{"fieldName":"n","visible":false,"numberFormat":{"type":"CIMNumericFormat"}},{"fieldName":"name","visible":false}]);
+    l["featureTable"]["fieldDescriptions"] = json!([{"fieldName":"n","visible":false,"numberFormat":{"type":"CIMNumericFormat","roundingValue":2}},{"fieldName":"name","visible":false}]);
     let out = s.run(ID, &f.params(l)).unwrap();
     let notes = out["notes"].as_array().unwrap();
     assert_eq!(notes.len(), 2, "{out}");
@@ -600,4 +599,48 @@ fn arcgis_lab_gamut_clipping_is_counted() {
     let out = s.run(ID, &f.params(l)).unwrap();
     assert_eq!(out["notes"][0]["loss"], "approximated.arcgis-symbol");
     assert_eq!(s.map().layer_by_name("Towns").unwrap().renderer.base_symbol().fill, Rgba::rgb(255, 0, 0));
+}
+
+#[test]
+fn arcgis_round_strokes_match_map_defaults() {
+    let f = Folder::new("round-strokes");
+    for (cap, join, expected) in [("Round", "Round", 0), ("Butt", "Round", 1), ("Round", "Bevel", 1), ("Square", "Miter", 2)] {
+        let mut l = layer();
+        let mut m = symbol();
+        let stroke = &mut m["symbol"]["symbolLayers"][0]["markerGraphics"][0]["symbol"]["symbolLayers"][1];
+        stroke["capStyle"] = json!(cap);
+        stroke["joinStyle"] = json!(join);
+        l["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":m});
+        let mut s = Session::new(Project::default());
+        let out = s.run(ID, &f.params(l)).unwrap();
+        let notes = out["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), expected, "{out}");
+        assert!(notes.iter().all(|n| n["loss"] == "dropped.arcgis-setting"));
+    }
+}
+
+#[test]
+fn arcgis_plain_numbers_and_hidden_geometry_are_quiet() {
+    let f = Folder::new("plain-numbers");
+    let plain = json!({"type":"CIMNumericFormat","alignmentOption":"esriAlignRight","alignmentWidth":0,"roundingOption":"esriRoundNumberOfDecimals","roundingValue":6,"showPlusSign":false,"useSeparator":false,"zeroPad":false});
+    for (key, value, count) in [
+        ("roundingValue", json!(6), 0),
+        ("roundingValue", json!(0), 0),
+        ("roundingValue", json!(2), 1),
+        ("alignmentWidth", json!(12), 1),
+        ("showPlusSign", json!(true), 1),
+        ("useSeparator", json!(true), 1),
+        ("zeroPad", json!(true), 1),
+        ("alignmentOption", json!("esriAlignLeft"), 1),
+    ] {
+        let mut l = layer();
+        let mut format = plain.clone();
+        format[key] = value;
+        l["featureTable"]["fieldDescriptions"] = json!([{"fieldName":"Shape","visible":false},{"fieldName":"n","numberFormat":format}]);
+        let mut s = Session::new(Project::default());
+        let out = s.run(ID, &f.params(l)).unwrap();
+        let notes = out["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), count, "{out}");
+        assert!(notes.iter().all(|n| n["loss"] == "dropped.arcgis-setting" && n["text"] == "field number format"));
+    }
 }

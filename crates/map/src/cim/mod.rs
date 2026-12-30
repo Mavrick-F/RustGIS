@@ -227,29 +227,41 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
 
 // CIMVectorLayers, CIMFieldDescription. Like edit.fieldAlias, retain
 // the physical name and limit display names to 255 characters.
-fn field_aliases(table: Item<'_>, c: &mut Coverage<'_>) -> Result<Vec<(String, String)>, String> {
-    let mut aliases = Vec::new();
-    let mut seen = HashSet::new();
+fn field_display(table: Item<'_>, c: &mut Coverage<'_>) -> Result<std::collections::BTreeMap<String, qgis::FieldDisplay>, String> {
+    let mut fields = std::collections::BTreeMap::<String, qgis::FieldDisplay>::new();
     for d in table.list("fieldDescriptions") {
         check()?;
         let field = d.get("fieldName").text();
         let alias = d.get("alias").text().trim();
-        if !alias.is_empty() && alias != field {
-            if field.is_empty() || field.len() > 4096 || alias.chars().nth(255).is_some() || !seen.insert(field.to_ascii_lowercase()) {
-                c.lost(LossCode::DroppedArcgisSetting, "field alias");
+        let renamed = !alias.is_empty() && alias != field;
+        let hidden = !d.get("visible").enabled();
+        if hidden || renamed {
+            if field.is_empty() || field.len() > 4096 {
+                if renamed {
+                    c.lost(LossCode::DroppedArcgisSetting, "field alias");
+                }
+                if hidden {
+                    c.lost(LossCode::DroppedArcgisSetting, "hidden field");
+                }
             } else {
-                aliases.push((field.into(), alias.into()));
+                let display = fields.entry(field.to_ascii_lowercase()).or_default();
+                display.hidden |= hidden;
+                if renamed {
+                    if alias.chars().nth(255).is_some() || display.alias.is_some() {
+                        c.lost(LossCode::DroppedArcgisSetting, "field alias");
+                    } else {
+                        display.alias = Some(alias.into());
+                    }
+                }
             }
         }
-        if !d.get("visible").enabled() {
-            c.lost(LossCode::DroppedArcgisSetting, "hidden field");
-        }
-        if d.get("numberFormat").present() {
+        let format = d.get("numberFormat");
+        if format.present() && !quiet::plain_number(format) {
             c.lost(LossCode::DroppedArcgisSetting, "field number format");
         }
         c.rest(d, &["fieldName", "alias", "visible", "numberFormat"]);
     }
-    Ok(aliases)
+    Ok(fields)
 }
 
 /// Missing data still leaves an editable layer, including on the web.
@@ -418,7 +430,7 @@ fn add_layer(
             let categories_by = renderer.as_ref().and_then(|r| {
                 r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
             });
-            let style = Style { field_aliases: field_aliases(table, c)?, renderer, categories_by, transparency, ..Default::default() };
+            let style = Style { field_display: field_display(table, c)?, renderer, categories_by, transparency, ..Default::default() };
             let source = connection(table.get("dataConnection"), dir, c).unwrap_or_else(|| {
                 c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
                 empty(render)
