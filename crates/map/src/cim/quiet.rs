@@ -3,6 +3,21 @@
 // owning type. A zero or false on an unfamiliar property is still a loss.
 use super::Item;
 
+// CIMNumberFormat.md v2/v3. Only the ordinary decimal presentation
+// needs no notice. Keep unknown options and non-numeric formats visible.
+pub(super) fn plain_number(format: Item<'_>) -> bool {
+    format.kind() == "CIMNumericFormat"
+        && format.children().into_iter().all(|(key, v)| match key.to_ascii_lowercase().as_str() {
+            "type" => true,
+            "alignmentoption" => v.text() == "esriAlignRight",
+            "alignmentwidth" => v.num() == Some(0.),
+            "roundingoption" => v.text() == "esriRoundNumberOfDecimals",
+            "roundingvalue" => matches!(v.num(), Some(0. | 6.)),
+            "showplussign" | "useseparator" | "zeropad" => !v.enabled(),
+            _ => false,
+        })
+}
+
 pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
     let key = key.to_ascii_lowercase();
     let key = key.as_str();
@@ -141,6 +156,8 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             "rotation" | "offsetx" | "offsety" => zero(),
             "rotateclockwise" => off() || owner.get("rotation").num() == Some(0.),
             "anchorpointunits" => !owner.get("anchorPoint").present(),
+            // Map lines and ordinary polygon outlines use round joins.
+            "capstyle" | "joinstyle" if kind == "CIMSolidStroke" => value.text() == "Round",
             "miterlimit" => owner.get("joinStyle").text() == "Round",
 
             _ => false,
