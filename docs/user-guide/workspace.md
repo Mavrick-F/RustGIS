@@ -390,8 +390,8 @@ with its original colouring.
 Other expressions, marker artwork, pop-ups and tables are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.
 Editor and cache settings and inactive display filters do not generate warnings.
-Column aliases are applied when the field exists. Hidden columns and number
-formats are counted. Lab colours use the ICC D50 white point and colours outside
+Column aliases are applied when the field exists. Messages count hidden fields that
+become visible and custom number formats. Lab colours use the ICC D50 white point and colours outside
 sRGB are clipped with a notice. Check the result before saving. The original
 document is never changed.
 
