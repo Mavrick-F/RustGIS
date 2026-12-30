@@ -3,13 +3,37 @@
 // owning type. A zero or false on an unfamiliar property is still a loss.
 use super::Item;
 
+// CIMNumberFormat.md v2/v3. Only the ordinary decimal presentation
+// needs no notice. Keep unknown options and non-numeric formats visible.
+pub(super) fn plain_number(format: Item<'_>) -> bool {
+    format.kind() == "CIMNumericFormat"
+        && format.children().into_iter().all(|(key, v)| match key.to_ascii_lowercase().as_str() {
+            "type" => true,
+            "alignmentoption" => v.text() == "esriAlignRight",
+            "alignmentwidth" => v.num() == Some(0.),
+            "roundingoption" => v.text() == "esriRoundNumberOfDecimals",
+            "roundingvalue" => matches!(v.num(), Some(0. | 6.)),
+            "showplussign" | "useseparator" | "zeropad" => !v.enabled(),
+            _ => false,
+        })
+}
+
+fn centered(point: Item<'_>) -> bool {
+    point.get("x").num() == Some(0.)
+        && point.get("y").num() == Some(0.)
+        && point.children().iter().all(|(k, _)| k.eq_ignore_ascii_case("x") || k.eq_ignore_ascii_case("y"))
+}
+
 pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
     let key = key.to_ascii_lowercase();
     let key = key.as_str();
     let zero = || value.num() == Some(0.);
     let off = || !value.enabled();
     let kind = owner.kind();
+    let drawn_marker = matches!(kind, "CIMVectorMarker" | "CIMCharacterMarker");
+    let marker = drawn_marker || kind == "CIMPictureMarker";
     match kind {
+        "CIMGeometricEffectDashes" => matches!(key, "linedashending" | "controlpointending") && value.text() == "NoConstraint",
         "CIMMap" | "CIMFeatureLayer" | "CIMGroupLayer" | "CIMRasterLayer" => {
             match key {
                 // Catalogue, authoring, cache, interaction and 3D state.
@@ -117,7 +141,10 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             _ => false,
         },
         "CIMPolygonSymbol" | "CIMLineSymbol" | "CIMPointSymbol" => match key {
-            "anglealignment" => value.text() == "Display",
+            // Marker and hatch angles are applied in screen coordinates.
+            "anglealignment" if kind != "CIMLineSymbol" => value.text() == "Display",
+            "halosize" if kind == "CIMPointSymbol" => value.num() == Some(1.) && !owner.get("haloSymbol").present(),
+            "scalex" if kind == "CIMPointSymbol" => value.num() == Some(1.),
             "thumbnailuri" => true,
             "userealworldsymbolsizes" => off(),
             _ => false,
@@ -140,8 +167,19 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
             "overprint" => off(),
             "rotation" | "offsetx" | "offsety" => zero(),
             "rotateclockwise" => off() || owner.get("rotation").num() == Some(0.),
-            "anchorpointunits" => !owner.get("anchorPoint").present(),
-            "miterlimit" => owner.get("joinStyle").text() == "Round",
+            "anchorpoint" if marker => centered(value),
+            "anchorpointunits" if marker => {
+                let point = owner.get("anchorPoint");
+                matches!(value.text(), "Relative" | "Absolute") && (!point.present() || centered(point))
+            }
+            "respectframe" | "scalesymbolsproportionally" if drawn_marker => value.is_true(),
+            "fonttype" if kind == "CIMCharacterMarker" => value.text() == "Unspecified",
+            "scalex" if kind == "CIMPictureMarker" => value.num() == Some(1.),
+            // Map lines and ordinary polygon outlines use round joins.
+            "capstyle" | "joinstyle" if kind == "CIMSolidStroke" => value.text() == "Round",
+            "miterlimit" if kind == "CIMSolidStroke" => {
+                value.num() == Some(10.) && matches!(owner.get("joinStyle").text(), "Round" | "Bevel")
+            }
 
             _ => false,
         },

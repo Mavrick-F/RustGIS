@@ -123,9 +123,7 @@ struct Stack {
     fills: Vec<FillLayer>,
 }
 
-// Sign follows the candidate stroke reader (f8f21f8f7, cim/symbol.rs):
-// assume positive CIM offsets are left, versus right in RustGIS. The
-// published CIM property table does not specify the side.
+// The CIM tables do not specify the side. Assume a positive offset is left.
 fn offset(effect: Item<'_>, c: &mut Coverage<'_>) -> f64 {
     let amount = effect.get("offset");
     let Some(n) = amount.num() else {

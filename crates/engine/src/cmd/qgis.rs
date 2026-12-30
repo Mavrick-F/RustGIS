@@ -417,17 +417,27 @@ pub(super) fn import_document(s: &mut Session, p: &Value, reader: Option<ArcgisR
                         report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisSymbol, "polygon fill on non-polygon data");
                     }
                 }
-                if arcgis && !layer.style.field_aliases.is_empty() {
+                if arcgis && !layer.style.field_display.is_empty() {
                     for added in s.map_mut().layers.iter_mut().filter(|l| !before.contains(&l.id)) {
-                        let mut aliases: std::collections::HashMap<_, _> =
-                            layer.style.field_aliases.iter().map(|(key, a)| (key.to_ascii_lowercase(), a)).collect();
+                        // Geometry is stored outside the attribute table. A hidden
+                        // source field is a loss only if it becomes a visible column.
+                        let mut pending = layer.style.field_display.clone();
                         for field in &mut added.dataset.fields {
                             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                            if let Some(alias) = aliases.remove(&field.name.to_ascii_lowercase()) {
-                                field.alias = Some(alias.clone());
+                            if let Some(display) = pending.remove(&field.name.to_ascii_lowercase()) {
+                                if display.hidden {
+                                    report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisSetting, "hidden field");
+                                }
+                                if display.alias.is_some() {
+                                    field.alias = display.alias;
+                                }
                             }
                         }
-                        for _ in aliases {
+                        for display in pending.into_values() {
+                            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                            if display.alias.is_none() {
+                                continue;
+                            }
                             report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisSetting, "alias for missing field");
                         }
                     }
