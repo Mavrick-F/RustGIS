@@ -367,6 +367,13 @@ fn polygon_merge_keeps_source_edge_values_and_undo() {
     assert!(actual.next().is_none());
     s.run("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!(all(&s), before);
+    // Values that don't fit the memory planned are said once, with why.
+    select(&mut s, &[0, 1]);
+    let mark = s.notice_mark();
+    rustgis_data::threads::within_share(1, 600, || s.run("edit.merge", &json!({}))).unwrap();
+    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).map(|n| n.text.clone()).collect();
+    assert!(matches!(&said[..], [text] if text.contains("too large")), "{said:?}");
+    assert_eq!(all(&s), vec![(None, None)]);
 }
 
 /// Merging points keeps their heights and measures when all have them, and exploding splits them

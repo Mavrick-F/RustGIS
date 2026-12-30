@@ -2289,7 +2289,10 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     changes.push(Change { before: Some(before), row: Some(keep) });
     l.selection = vec![keep];
     l.touch_geometry();
-    super::edit::say_zm_drops(s, &drops, "Merge");
+    // Once: what the union's lookup says it couldn't keep covers these rows.
+    if !notices.iter().any(|notice| notice.code == rustgis_data::loss::LossCode::DroppedZm) {
+        super::edit::say_zm_drops(s, &drops, "Merge");
+    }
     for notice in notices {
         s.say(rustgis_data::loss::Note::loss(notice.code, notice.text));
     }

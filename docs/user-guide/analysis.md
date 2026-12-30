@@ -701,9 +701,8 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   height and one without, a point has none.
 - Buffer and Service Area polygons drop source heights and measures with a notice because their
   outlines follow no source point or edge.
-- *Drops them*, with a notice: grids
-  such as A5 Grid and Aggregate Points to A5.
-  Vector to PMTiles writes tile coordinates in x and y.
+- *Drops them*, with a notice: tools that write grid cells, such as A5 Grid and Aggregate Points
+  to A5, and Vector to PMTiles, whose tiles hold only x and y.
 
 No tool makes up a height, and one the data doesn't give is never written as 0. A result's heights
 are recorded in the vertical system of the layer they came from. Heights are not converted: when

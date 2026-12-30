@@ -15192,6 +15192,71 @@ mod tests {
         }
     }
 
+    /// Every ring Repair drops has its values counted once, whatever it is dropped for, and none of
+    /// them is taken by the output or counted again at a corner it shared.
+    #[test]
+    fn repair_counts_the_values_of_each_dropped_ring_once() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+        let square = |x: f64| vec![c(x, 0.0), c(x + 4.0, 0.0), c(x + 4.0, 4.0), c(x, 4.0), c(x, 0.0)];
+        let flat = |x: f64| vec![c(x + 1.0, 1.0), c(x + 2.0, 1.0), c(x + 3.0, 1.0), c(x + 1.0, 1.0)];
+        let thin = vec![c(1.0, 3.0), c(3.0, 3.0), c(3.0, 3.0 + 1e-12), c(1.0, 3.0)];
+        let hole = vec![c(1.0, 2.0), c(2.0, 2.0), c(2.0, 3.0), c(1.0, 2.0)];
+        let kept = || vec![vec![square(0.0)]];
+        for (name, parts, made, lost) in [
+            ("a collinear hole", vec![vec![square(0.0), flat(0.0)]], kept(), 4),
+            ("a one-point hole on a corner", vec![vec![square(0.0), vec![c(0.0, 0.0)]]], kept(), 1),
+            ("a hole narrower than the grid, beside a collinear one", vec![vec![square(0.0), flat(0.0), thin]], kept(), 8),
+            ("a part without area, and its hole", vec![vec![flat(9.0), hole], vec![square(0.0)]], kept(), 8),
+            (
+                "holes after a dropped one and a dropped part",
+                vec![vec![vec![c(9.0, 9.0)]], vec![square(0.0), vec![c(1.0, 3.0)], flat(0.0)]],
+                kept(),
+                6,
+            ),
+        ] {
+            for rule in ["Shells Minus Holes", "Even-Odd"] {
+                for valued in [true, false] {
+                    let mut z = Vec::new();
+                    for ring in parts.iter().flatten() {
+                        let outer = ring.len() == 5;
+                        z.extend(ring.iter().map(|_| {
+                            if outer {
+                                1.0
+                            } else if valued {
+                                9.0
+                            } else {
+                                f64::NAN
+                            }
+                        }));
+                    }
+                    let shape = Shape::with_zm(Geometry::Polygon(parts.clone()), Zm::new(Some(z), None).unwrap()).unwrap();
+                    let mut input = Dataset::new("polys", GeometryType::Polygon, vec![]);
+                    input.push_next_shape(Some(shape), vec![]);
+                    let input = Map(HashMap::from([("polys".into(), input)]));
+                    let result = crate::run("repairGeometry", &input, &serde_json::json!({"input": "polys", "rule": rule})).unwrap();
+                    let said = result.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.as_str()).collect::<Vec<_>>();
+                    if valued {
+                        let want = format!(
+                            "Repair Geometry: {lost} source vertex position(s) lost a height or measure with discarded polygon rings"
+                        );
+                        assert_eq!(said, [want], "{name}, {rule}");
+                    } else {
+                        assert!(said.is_empty(), "{name}, {rule}: {said:?}");
+                    }
+                    let Output::Layer(out) = result.output else { panic!("a vector layer") };
+                    let Some(Geometry::Polygon(got)) = out.features.geometry(0).map(Cow::into_owned) else { panic!("a polygon") };
+                    assert_eq!(
+                        got.iter().map(Vec::len).collect::<Vec<_>>(),
+                        made.iter().map(Vec::len).collect::<Vec<_>>(),
+                        "{name}, {rule}"
+                    );
+                    assert!(out.features.zm(0).unwrap().z().unwrap().iter().all(|z| *z == 1.0), "{name}, {rule}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn trace_counts_an_ordinate_absent_from_a_valued_line() {
         use rustgis_data::loss::LossCode;

@@ -95,7 +95,7 @@ struct Vertex {
 }
 
 // Vertex records, packed tree construction and a worst-case candidate list.
-const SOURCE_VERTEX_BYTES: usize = 2 * size_of::<Vertex>() + 72;
+pub(crate) const SOURCE_VERTEX_BYTES: usize = 2 * size_of::<Vertex>() + 72;
 
 impl Vertex {
     fn extent(&self) -> Extent {
@@ -906,8 +906,8 @@ impl<'r, 'a> Restorer<'r, 'a> {
 }
 
 impl Notices {
-    pub(crate) fn placed_counts(&self) -> (usize, usize) {
-        (self.interpolated, self.missing)
+    pub(crate) fn placed_counts(&self) -> (usize, usize, usize) {
+        (self.interpolated, self.missing, self.coincident)
     }
 
     pub(crate) fn coincident_values_lost(&mut self, n: usize) {

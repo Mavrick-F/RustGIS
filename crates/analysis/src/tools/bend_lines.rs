@@ -27,6 +27,8 @@ struct Counts {
     zm_missing: usize,
     zm_interpolated: usize,
     zm_refused: usize,
+    /// Arc vertices where the input had several values at one place, of which one is kept.
+    zm_coincident: usize,
     /// Copied: no length between the ends.
     flat: usize,
     /// Copied: an end missing or infinite, or an arc past a pole or too large to compute.
@@ -52,7 +54,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     let mut total = Counts::default();
     crate::control::begin(rows.len());
-    let threads = crate::parallel::threads_for(rows.len(), PARALLEL_FEATURES);
+    let threads = crate::parallel::threads_for_scratch(rows.len(), PARALLEL_FEATURES, lookup_bytes(ds, &rows)?);
     crate::parallel::try_map_runs_on(
         &rows,
         threads,
@@ -71,6 +73,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             total.zm_missing += counts.zm_missing;
             total.zm_interpolated += counts.zm_interpolated;
             total.zm_refused += counts.zm_refused;
+            total.zm_coincident += counts.zm_coincident;
             let shape = match geometry {
                 Some(g) => Some(g),
                 // As stored, its heights and measures too.
@@ -107,13 +110,15 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     }
     r.losses.extend(crate::heights::Between { interpolated: total.zm_interpolated, missing: 0 }.loss(TOOL));
     let missing = (total.zm_missing > 0).then(|| format!("{} new arc vertices have no source Z or M value", total.zm_missing));
+    let coincident = (total.zm_coincident > 0)
+        .then(|| format!("{} point(s) lost a height or measure where coincident source values disagreed", total.zm_coincident));
     let refused = (total.zm_refused > 0).then(|| {
         format!(
             "{} feature(s) could only keep their ends on new arcs in the memory planned. To keep more values, split long lines",
             total.zm_refused
         )
     });
-    let reasons = missing.into_iter().chain(refused).collect::<Vec<_>>();
+    let reasons = missing.into_iter().chain(coincident).chain(refused).collect::<Vec<_>>();
     if !reasons.is_empty() {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedZm,
@@ -121,6 +126,20 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         });
     }
     Ok(r)
+}
+
+/// The most scratch a source lookup of `rows` takes: that of the longest part with heights or
+/// measures and vertices between its ends. One past the whole limit is refused, so takes no more.
+fn lookup_bytes(ds: &Dataset, rows: &[usize]) -> Result<usize, String> {
+    let mut longest = 0;
+    for &row in rows {
+        crate::control::check()?;
+        let Some(f) = ds.features.row(row).filter(|f| f.has_zm()) else { continue };
+        if let Some(Geometry::Line(parts)) = f.geometry().as_deref() {
+            longest = parts.iter().map(Vec::len).filter(|&n| n > 2).fold(longest, usize::max);
+        }
+    }
+    Ok(longest.saturating_mul(crate::source_values::SOURCE_VERTEX_BYTES).min(crate::parallel::scratch_budget()))
 }
 
 fn no_memory(e: TryReserveError) -> String {
@@ -256,9 +275,10 @@ fn bend_geometry(g: Option<&Geometry>, zm: Option<&Zm>, arc: Arc) -> Result<(Opt
                     // own values even where they touch the bent line.
                     let mut notices = crate::source_values::Notices::default();
                     let picked = notices.restore_line_part(arc, part, zm, start, to_plane, TOOL)?;
-                    let (interpolated, missing) = notices.placed_counts();
+                    let (interpolated, missing, coincident) = notices.placed_counts();
                     counts.zm_interpolated += interpolated;
                     counts.zm_missing += missing;
+                    counts.zm_coincident += coincident;
                     values.take(Some(zm), start..start + 1, false, TOOL)?;
                     if let Some(picked) = &picked {
                         values.take(Some(picked), 1..arc.len() - 1, false, TOOL)?;
@@ -383,6 +403,38 @@ mod tests {
         let (out, _) = bend_geometry(Some(&line), Some(&zm), Arc { bulge: 0.2, vertices: 3 }).unwrap();
         let values = Zm::new(Some(vec![1.0, f64::NAN, 4.0]), Some(vec![11.0, f64::NAN, 44.0])).unwrap();
         assert_eq!(out.unwrap().zm(), Some(&values));
+    }
+
+    /// Two values at one place kept once: the other is counted, and equal ones aren't.
+    #[test]
+    fn a_bent_line_counts_a_value_lost_at_a_repeated_vertex() {
+        let c = Coord::new;
+        let _plane = install(RunPlane { plane: Plane::Own, unit_m: 1.0, axes: [(1.0, 0.0), (0.0, 1.0)] });
+        let arc = Arc { bulge: 0.2, vertices: 3 };
+        let made = bend(&[c(0.0, 0.0), c(1.0, 0.0)], arc).unwrap();
+        let Bent::Arc(made) = made else { panic!("no arc") };
+        let line = Geometry::Line(vec![vec![made[0], made[1], made[1], c(0.7, 0.0), made[2]]]);
+        for (second, lost) in [(3.0, 1), (2.0, 0)] {
+            let zm = Zm::new(Some(vec![1.0, 2.0, second, 5.0, 4.0]), None).unwrap();
+            let (out, counts) = bend_geometry(Some(&line), Some(&zm), arc).unwrap();
+            assert_eq!(out.unwrap().zm().unwrap().z(), Some([1.0, 2.0, 4.0].as_slice()));
+            assert_eq!((counts.zm_coincident, counts.zm_missing), (lost, 0));
+        }
+    }
+
+    /// Fewer threads run when the lookups of a few very long lines wouldn't fit side by side.
+    #[test]
+    fn lookup_scratch_follows_the_longest_valued_part() {
+        let line = |n: u32| Geometry::Line(vec![(0..n).map(|i| Coord::new(f64::from(i) * 1e-3, 0.0)).collect()]);
+        let mut ds = Dataset::new("input", GeometryType::Polyline, vec![]);
+        ds.push_next(Some(line(50)), vec![]);
+        for n in [2, 10] {
+            let zm = Zm::new(Some(vec![1.0; n as usize]), None).unwrap();
+            ds.push_next_shape(Some(Shape::with_zm(line(n), zm).unwrap()), vec![]);
+        }
+        let per_vertex = crate::source_values::SOURCE_VERTEX_BYTES;
+        assert_eq!(lookup_bytes(&ds, &[0, 1]).unwrap(), 0);
+        assert_eq!(lookup_bytes(&ds, &[0, 1, 2]).unwrap(), 10 * per_vertex);
     }
 
     #[test]

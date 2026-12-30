@@ -98,47 +98,44 @@ fn repaired_line_values(
     taken.zm(TOOL).map(Some)
 }
 
-/// Counts valued positions in rings that the polygon cleanup necessarily discards.
-fn discarded_polygon_values(source: &Geometry, zm: &Zm) -> Result<usize, String> {
-    let Geometry::Polygon(parts) = source else { return Ok(0) };
-    let mut offset = 0;
-    let mut removed = 0;
+/// `source` and its values without the rings the repair dropped (`lost`, [`Repaired::lost`]), and
+/// how many of the vertices left out had a height or measure. Left in, a dropped ring's values
+/// could be offered to a vertex of the output, or counted a second time as lost there.
+fn without_lost_rings(source: &Geometry, zm: &Zm, lost: &[(usize, usize)]) -> Result<(Geometry, Zm, usize), String> {
+    let no_memory = |e: TryReserveError| crate::heights::no_memory(TOOL, &e);
+    let Geometry::Polygon(parts) = source else { return Err(crate::heights::misplaced(TOOL)) };
     let lists = [zm.z(), zm.m()];
-    for part in parts {
-        let mut exterior_gone = false;
+    let (mut kept_parts, mut at, mut removed, mut offset) = (Vec::new(), Vec::new(), 0usize, 0usize);
+    kept_parts.try_reserve_exact(parts.len()).map_err(no_memory)?;
+    at.try_reserve_exact(source.coord_count()).map_err(no_memory)?;
+    for (p, part) in parts.iter().enumerate() {
+        let whole = lost.binary_search(&(p, 0)).is_ok();
+        let mut kept = Vec::new();
+        kept.try_reserve_exact(part.len()).map_err(no_memory)?;
         for (r, ring) in part.iter().enumerate() {
             crate::control::check()?;
-            let mut seen = [None; 2];
-            let mut degenerate = true;
-            if !exterior_gone {
-                for (i, &at) in ring.iter().enumerate() {
+            let next = offset + ring.len();
+            if whole || lost.binary_search(&(p, r)).is_ok() {
+                for i in offset..next {
                     if i.is_multiple_of(4096) {
                         crate::control::check()?;
                     }
-                    if !seen.contains(&Some(at)) {
-                        if let Some(place) = seen.iter_mut().find(|c| c.is_none()) {
-                            *place = Some(at);
-                        } else {
-                            degenerate = false;
-                            break;
-                        }
-                    }
+                    removed += usize::from(lists.iter().flatten().any(|v| v.get(i).is_some_and(|v| v.is_finite())));
                 }
+            } else {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(ring.len()).map_err(no_memory)?;
+                copy.extend_from_slice(ring);
+                kept.push(copy);
+                at.extend(offset..next);
             }
-            exterior_gone |= r == 0 && degenerate;
-            if degenerate {
-                for i in 0..ring.len() {
-                    if i.is_multiple_of(4096) {
-                        crate::control::check()?;
-                    }
-                    let valued = lists.iter().flatten().any(|v| v.get(offset + i).is_some_and(|v| v.is_finite()));
-                    removed += usize::from(valued);
-                }
-            }
-            offset += ring.len();
+            offset = next;
+        }
+        if !kept.is_empty() {
+            kept_parts.push(kept);
         }
     }
-    Ok(removed)
+    Ok((Geometry::Polygon(kept_parts), crate::heights::picked(zm, &at, TOOL)?, removed))
 }
 
 /// Writes every processed feature with its id, attributes and a text field of what was repaired:
@@ -197,7 +194,8 @@ enum Written {
     Without,
     Repaired {
         geometry: Geometry,
-        discarded_rings: bool,
+        /// The rings of a polygon the repair dropped ([`Repaired::lost`]).
+        lost: Vec<(usize, usize)>,
     },
 }
 
@@ -309,10 +307,7 @@ fn run_with_room(
                 tally.even_odd += usize::from(rebuilt_even_odd(&r, rule));
                 tally.duplicates += r.duplicates;
                 tally.duplicate_features += usize::from(r.duplicates > 0);
-                (
-                    joined(&repaired_names(&r, rule), ", ").map_err(no_memory)?,
-                    Written::Repaired { geometry: r.geometry, discarded_rings: r.dropped > 0 },
-                )
+                (joined(&repaired_names(&r, rule), ", ").map_err(no_memory)?, Written::Repaired { geometry: r.geometry, lost: r.lost })
             }
             Outcome::Gone(why) => {
                 if let Some(n) = Gone::ALL.iter().position(|g| *g == why).and_then(|k| tally.gone.get_mut(k)) {
@@ -399,16 +394,20 @@ fn run_with_room(
                 zm_removed += usize::from(f.zm().is_some());
                 None
             }
-            Written::Repaired { geometry: g, discarded_rings } => {
+            Written::Repaired { geometry: g, lost } => {
                 let zm = if let Some(values) = f.zm() {
                     let source = f.geometry().ok_or_else(|| crate::heights::misplaced(TOOL))?;
                     match repaired_line_values(&source, &g, &values, &mut heights)? {
                         Some(zm) => Some(zm),
                         None => {
-                            if discarded_rings {
-                                heights.removed_polygon_vertices(discarded_polygon_values(&source, &values)?);
-                            }
                             let domain = source.extent();
+                            let (source, values) = if lost.is_empty() {
+                                (source, values)
+                            } else {
+                                let (source, values, removed) = without_lost_rings(&source, &values, &lost)?;
+                                heights.removed_polygon_vertices(removed);
+                                (Cow::Owned(source), Cow::Owned(values))
+                            };
                             heights.restore_shapes(&g, std::iter::once(Some((source, values))), domain, std::convert::identity, TOOL)?
                         }
                     }

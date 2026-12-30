@@ -422,6 +422,18 @@ fn along(a: Coord, b: Coord, t: f64) -> Coord {
     }
 }
 
+/// `share` of the way from `ta` to `tb`, exactly `ta` and `tb` at the ends as [`along`] is, so
+/// pieces that meet at a facility read one value there.
+fn share_between(ta: f64, tb: f64, share: f64) -> f64 {
+    if share <= 0.0 {
+        ta
+    } else if share >= 1.0 {
+        tb
+    } else {
+        ta + share * (tb - ta)
+    }
+}
+
 /// Service Area: the lines reached within each break from the nearest facility, each line cut
 /// where a break or the facility it is nearest changes. One search from every facility at once,
 /// then a parallel pass over the network's segments whose chunks merge in source order.
@@ -553,7 +565,7 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                                 let ta = if stop == 0 { 0.0 } else { fraction(la)? };
                                 let tb = if stop + 2 == stops.len() { 1.0 } else { fraction(lb)? };
                                 let read = |share, said: &mut crate::heights::Between| {
-                                    let t = ta + share * (tb - ta);
+                                    let t = share_between(ta, tb, share);
                                     crate::heights::between_values(zm, *vertices, t, said).ok_or_else(|| crate::heights::misplaced(TOOL))
                                 };
                                 let mut repeated = crate::heights::Between::default();
@@ -2301,6 +2313,27 @@ mod tests {
         };
         assert!((east_end(first) - 0.008).abs() < 1e-6, "{}", east_end(first));
         assert!(east_end(second) > 0.029, "the second shop reaches the end of the costly line: {}", east_end(second));
+    }
+
+    /// The pieces on both sides of a facility read one value where they meet, so facilities along
+    /// one valued segment never report different values from rounding alone.
+    #[test]
+    fn service_area_joins_at_a_facility_without_a_false_conflict() {
+        let mut lines = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        let zm = Zm::new(Some(vec![3.1, 47.7]), None).unwrap();
+        lines.push_next_shape(Some(Shape::with_zm(Geometry::Line(vec![vec![c(0.0, 0.0), c(0.03, 0.0)]]), zm).unwrap()), vec![]);
+        let mut uneven = 0;
+        for i in 1..=300 {
+            let i = f64::from(i);
+            let at = [0.1 + 0.2 * (i * 0.618).fract(), 0.4 + 0.2 * (i * 0.414).fract(), 0.7 + 0.2 * (i * 0.732).fract()];
+            uneven += at.windows(2).filter(|w| w[0] + (w[1] - w[0]) != w[1]).count();
+            assert!(at.windows(2).all(|w| share_between(w[0], w[1], 0.0) == w[0] && share_between(w[0], w[1], 1.0) == w[1]));
+            let shops = points("shops", &at.map(|t| Some(c(0.03 * t, 0.0))));
+            let inputs = map(vec![lines.clone(), shops]);
+            let r = service_area(&inputs, &json!({"network": "roads", "facilities": "shops", "breaks": 5})).unwrap();
+            assert!(r.losses.iter().all(|l| l.code != rustgis_data::loss::LossCode::DroppedZm), "{at:?}: {:?}", r.losses);
+        }
+        assert!(uneven > 0, "some of these round, or the test shows nothing");
     }
 
     /// A part of a segment across ±180° runs the short way, near the antimeridian, not round the
