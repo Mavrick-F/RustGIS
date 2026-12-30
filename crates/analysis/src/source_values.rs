@@ -571,11 +571,13 @@ struct RowMatches {
     first: [f64; 2],
     first_roundoff: [f64; 2],
     differs: [bool; 2],
+    /// A source vertex at the place has a value, which the best match may lack.
+    at_vertex: [bool; 2],
 }
 
 impl Default for RowMatches {
     fn default() -> Self {
-        Self { best: None, first: [f64::NAN; 2], first_roundoff: [0.0; 2], differs: [false; 2] }
+        Self { best: None, first: [f64::NAN; 2], first_roundoff: [0.0; 2], differs: [false; 2], at_vertex: [false; 2] }
     }
 }
 
@@ -591,6 +593,9 @@ impl RowMatches {
                     *differs |= values_differ(*first, value, *first_roundoff, roundoff);
                 }
             }
+        }
+        for (at_vertex, value) in self.at_vertex.iter_mut().zip(matched.values) {
+            *at_vertex |= matched.vertex && value.is_finite();
         }
         if self.best.as_ref().is_none_or(|best| matched.cmp(best).is_gt()) {
             self.best = Some(matched);
@@ -627,16 +632,18 @@ impl Placed {
             *dimension |= matched;
         }
         let slots = self.values.iter_mut().zip(&mut self.between).zip(&mut self.offers).zip(&mut self.roundoff);
-        for (((((slot, between), offers), roundoff), (value, error)), differs) in
-            slots.zip(found.values.into_iter().zip(found.roundoff)).zip(row.differs)
+        for ((((((slot, between), offers), roundoff), (value, error)), differs), at_vertex) in
+            slots.zip(found.values.into_iter().zip(found.roundoff)).zip(row.differs).zip(row.at_vertex)
         {
             if slot.is_nan() && value.is_finite() {
                 *slot = value;
                 *between = found.between;
                 *roundoff = error;
-                if differs {
-                    *offers = candidates.clone();
-                }
+                *offers = if differs { candidates.clone() } else { 0..0 };
+            } else if slot.is_nan() && at_vertex {
+                // The vertex followed has no value, but another at the same place does: lost unless
+                // the output has it there.
+                *offers = candidates.clone();
             } else if slot.is_finite() && value.is_finite() {
                 self.conflict |= values_differ(*slot, value, *roundoff, error);
             }

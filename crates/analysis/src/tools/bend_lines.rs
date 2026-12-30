@@ -414,10 +414,13 @@ mod tests {
         let made = bend(&[c(0.0, 0.0), c(1.0, 0.0)], arc).unwrap();
         let Bent::Arc(made) = made else { panic!("no arc") };
         let line = Geometry::Line(vec![vec![made[0], made[1], made[1], c(0.7, 0.0), made[2]]]);
-        for (second, lost) in [(3.0, 1), (2.0, 0)] {
-            let zm = Zm::new(Some(vec![1.0, 2.0, second, 5.0, 4.0]), None).unwrap();
+        // One of the two having none is a value lost too; neither having one isn't.
+        for (first, second, lost) in [(2.0, 3.0, 1), (2.0, 2.0, 0), (f64::NAN, 3.0, 1), (f64::NAN, f64::NAN, 0)] {
+            let zm = Zm::new(Some(vec![1.0, first, second, 5.0, 4.0]), None).unwrap();
             let (out, counts) = bend_geometry(Some(&line), Some(&zm), arc).unwrap();
-            assert_eq!(out.unwrap().zm().unwrap().z(), Some([1.0, 2.0, 4.0].as_slice()));
+            let out = out.unwrap();
+            let kept = out.zm().unwrap().z().unwrap();
+            assert!(kept[0] == 1.0 && kept[2] == 4.0 && (kept[1] == first || first.is_nan() && kept[1].is_nan()), "{kept:?}");
             assert_eq!((counts.zm_coincident, counts.zm_missing), (lost, 0));
         }
     }
