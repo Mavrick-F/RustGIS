@@ -4895,7 +4895,7 @@ fn materialize_copy(
         let overlap_limit = rustgis_data::memory::thread_scratch().min(64 << 20) as u64;
         let overlap_bytes = (parquet_layer(p, path).is_none() && rustgis_data::threads::max() > 1)
             .then(|| {
-                let mut file = std::fs::File::open(path).ok()?;
+                let mut file = rustgis_data::provenance::open(path).ok()?;
                 let meta = file.metadata().ok()?;
                 if !meta.is_file() || meta.len() > overlap_limit {
                     return None;
@@ -4911,8 +4911,8 @@ fn materialize_copy(
             let shared = rustgis_data::source::Shared(std::sync::Arc::clone(&bytes));
             let name = src.info().name.as_str();
             let (read_res, hash_res) = std::thread::scope(|scope| {
-                let hash_handle = std::thread::Builder::new()
-                    .spawn_scoped(scope, || rustgis_data::sync::FileSync::of_bytes(Path::new(path), meta.as_ref(), &bytes));
+                let hash_handle =
+                    std::thread::Builder::new().spawn_scoped(scope, || rustgis_data::sync::FileSync::of_bytes(Path::new(path), &bytes));
                 let read_res = match rustgis_data::source::parquet::ParquetSource::open_shared(shared, name) {
                     Ok(again) => {
                         let mut info = again.info().clone();
@@ -4931,10 +4931,16 @@ fn materialize_copy(
                 let hash_res = match hash_handle.map(std::thread::ScopedJoinHandle::join) {
                     Ok(Ok(sync)) => Some(sync),
                     Ok(Err(panic)) => std::panic::resume_unwind(panic),
-                    Err(_) => Some(rustgis_data::sync::FileSync::of_bytes(Path::new(path), meta.as_ref(), &bytes)),
+                    Err(_) => Some(rustgis_data::sync::FileSync::of_bytes(Path::new(path), &bytes)),
                 };
                 (read_res, hash_res)
             });
+            // Transfer provenance onto the calling thread: `FileSync::of_bytes` ran on a worker
+            // thread without thread-local capture, and `open_shared` leaves path attribution unset.
+            rustgis_data::provenance::path(Path::new(path));
+            if let Some(sha256) = hash_res.as_ref().and_then(rustgis_data::sync::FileSync::primary_sha256) {
+                rustgis_data::provenance::hashed(Path::new(path), meta.as_ref(), sha256.to_string());
+            }
             (read_res, hash_res)
         } else {
             rustgis_data::sync::FileSync::around(Path::new(path), || {
@@ -21005,5 +21011,51 @@ mod geodatabase_tests {
             drop(s2);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geoparquet_overlap_materialize_records_provenance_identically() {
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-geoparquet-overlap-prov-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("sample.parquet");
+
+        let mut ds = Dataset::new("sample", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        for i in 0..8 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), f64::from(i)))), vec![Value::Text(format!("p{i}"))]);
+        }
+        let bytes = rustgis_data::source::parquet::write(&ds).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let path_str = path.to_str().unwrap();
+        let params = serde_json::json!({"path": path_str, "stream": false});
+
+        // Open outside capture so we observe only what `materialize_copy` itself records.
+        let src = rustgis_data::source::parquet::ParquetSource::open_path(&path, "sample").unwrap();
+
+        let non_overlap = rustgis_data::threads::within_share(1, usize::MAX, || {
+            let capture = rustgis_data::provenance::Capture::start();
+            let (read_ds, report) = super::materialize_copy(&src, &params, Some(path_str)).unwrap();
+            assert_eq!(read_ds.features.len(), 8);
+            assert!(report.synced.is_some());
+            capture.inputs()
+        });
+
+        let overlap = {
+            let capture = rustgis_data::provenance::Capture::start();
+            let (read_ds, report) = super::materialize_copy(&src, &params, Some(path_str)).unwrap();
+            assert_eq!(read_ds.features.len(), 8);
+            assert!(report.synced.is_some());
+            capture.inputs()
+        };
+
+        assert_eq!(non_overlap.len(), 1);
+        assert!(non_overlap[0].sha256.is_some(), "non-overlapped path must record sha256");
+        assert_eq!(overlap, non_overlap, "overlapped materialize_copy must record identical provenance");
     }
 }

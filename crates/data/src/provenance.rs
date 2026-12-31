@@ -536,7 +536,7 @@ fn a_project_read_error_is_distinct_from_a_short_file() {
 
 /// Reuses a digest an existing reader already computed; this adds no hashing or file read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn hashed(path: &Path, metadata: Option<&Metadata>, sha256: String) {
+pub fn hashed(path: &Path, metadata: Option<&Metadata>, sha256: String) {
     if active() {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).display().to_string();
         record([Fingerprint {

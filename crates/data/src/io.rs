@@ -688,6 +688,11 @@ impl<'a> Placing<'a> {
         self.to.filter(|to| self.leaving_out && !to.is_identity()).map(|_| self.converted)
     }
 
+    /// Whether a layer is written with no target system, so its geometries are not converted.
+    pub(crate) fn is_unconverted(&self) -> bool {
+        self.to.is_none()
+    }
+
     /// Gives `add` `ds`'s rows as features, a run at a time, in order, converted when they are to
     /// be: as they are held, the parts they are kept in ([`crate::Features::visit_row_chunks`]);
     /// converted, runs of enough rows to convert on several threads, within about
@@ -912,13 +917,6 @@ impl crate::source::parquet::GroupRows for LayerRows<'_> {
     fn held_zm(&self, i: usize) -> Option<Cow<'_, Zm>> {
         let moved = self.placed.as_ref().and_then(|placed| placed.get(i)?.1.as_ref());
         moved.map(Cow::Borrowed).or_else(|| self.rows.get(i)?.zm())
-    }
-}
-
-/// Whether `self` needs to convert geometries when writing a layer.
-impl Placing<'_> {
-    pub(crate) fn is_unconverted(&self) -> bool {
-        self.to.is_none()
     }
 }
 

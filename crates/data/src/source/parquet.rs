@@ -1765,7 +1765,18 @@ impl ParquetSource {
     /// With `only`, the rows hold just the fields at those places (in [`SourceInfo::fields`]) and
     /// no geometry, and only their columns and the geometry's are read; the same rows are read and
     /// left out.
-    fn visit_rows(&self, extent: Option<Extent>, mut sink: super::chunk_memory::ReadRows<'_>, only: Option<&[usize]>) -> Result<Batch> {
+    fn visit_rows(&self, extent: Option<Extent>, sink: super::chunk_memory::ReadRows<'_>, only: Option<&[usize]>) -> Result<Batch> {
+        self.visit_rows_on(crate::threads::max(), extent, sink, only)
+    }
+
+    /// As [`Self::visit_rows`], decoding WKB chunks on at most `threads` threads.
+    fn visit_rows_on(
+        &self,
+        threads: usize,
+        extent: Option<Extent>,
+        mut sink: super::chunk_memory::ReadRows<'_>,
+        only: Option<&[usize]>,
+    ) -> Result<Batch> {
         let decoded = std::cell::LazyCell::new(|| self.decoded_limit());
         if self.remote.is_some() {
             return Err(DataError::Unsupported("a whole GeoParquet by its web address read a chunk at a time".into()));
@@ -1936,20 +1947,20 @@ impl ParquetSource {
             }
             let mut decoder = workspace.map_or(0, |_| whole_group_bytes(&take, &geoms, &attrs).saturating_add(counts));
             let slots = block(width.saturating_mul(size_of::<Value>()));
-            let rows_idx: Vec<usize> = take.iter().enumerate().filter_map(|(r, &t)| t.then_some(r)).collect();
             let keep_geom = only.is_none();
             let splitting = sink.split().is_some();
             // Decode WKB geometries in parallel chunks on desktop when there are enough rows,
-            // checking the workspace budget for each chunk and falling back to sequential decoding
-            // if a chunk's upper bound would exceed the budget.
+            // checking both `memory::thread_scratch` and any whole-read workspace budget for each
+            // chunk and falling back to sequential decoding if a chunk's upper bound exceeds either.
             #[cfg(not(target_arch = "wasm32"))]
             const WKB_CHUNK: usize = 4096;
             #[cfg(not(target_arch = "wasm32"))]
-            let threads = crate::threads::max();
-            #[cfg(not(target_arch = "wasm32"))]
             let use_parallel = threads > 1 && wanted >= WKB_CHUNK;
             #[cfg(target_arch = "wasm32")]
-            let use_parallel = false;
+            let use_parallel = {
+                let _ = threads;
+                false
+            };
 
             if use_parallel {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1961,7 +1972,8 @@ impl ParquetSource {
                         let chunk_geoms = geoms.get_mut(k..end).unwrap_or_default();
                         let chunk_bound: usize =
                             chunk_geoms.iter().flatten().map(|b| wkb::shape_workspace_bound(b)).fold(0usize, usize::saturating_add);
-                        let fits_chunk = workspace.is_none_or(|check| check(decoder.saturating_add(chunk_bound)).is_ok());
+                        let fits_chunk = chunk_bound <= crate::memory::thread_scratch()
+                            && workspace.is_none_or(|check| check(decoder.saturating_add(chunk_bound)).is_ok());
                         if fits_chunk {
                             let workers = threads.min(chunk_len.div_ceil(512)).max(1);
                             let slice_len = chunk_len.div_ceil(workers);
@@ -1995,7 +2007,6 @@ impl ParquetSource {
                             })?;
                             for (offset, item) in decoded_chunks.into_iter().flatten().enumerate() {
                                 let idx = k + offset;
-                                let r = rows_idx.get(idx).copied().unwrap_or(0);
                                 crate::progress::step(1)?;
                                 let raw = chunk_geoms.get_mut(offset).and_then(Option::take);
                                 if workspace.is_some()
@@ -2035,7 +2046,7 @@ impl ParquetSource {
                                     }
                                     values.push(cell);
                                 }
-                                let feature = Feature::with_shape(start.saturating_add(r as u64 + 1), geometry, values);
+                                let feature = Feature::with_shape(start.saturating_add(idx as u64 + 1), geometry, values);
                                 out.matched += 1;
                                 let row_decoder = decoder.saturating_add(lossy.as_ref().map_or(0, |b| block(b.capacity())));
                                 part_kept +=
@@ -2044,9 +2055,8 @@ impl ParquetSource {
                             k = end;
                             continue;
                         }
-                        // Fallback: row-by-row for a chunk whose upper bound exceeds workspace.
+                        // Fallback: row-by-row for a chunk whose upper bound exceeds workspace or thread scratch.
                         for idx in k..end {
-                            let r = rows_idx.get(idx).copied().unwrap_or(0);
                             crate::progress::step(1)?;
                             let (mut part, mut lossy) = (false, None);
                             let geometry = if let Some(encoded) = geoms.get_mut(idx).and_then(Option::take) {
@@ -2091,7 +2101,7 @@ impl ParquetSource {
                                 }
                                 values.push(cell);
                             }
-                            let feature = Feature::with_shape(start.saturating_add(r as u64 + 1), geometry, values);
+                            let feature = Feature::with_shape(start.saturating_add(idx as u64 + 1), geometry, values);
                             out.matched += 1;
                             let row_decoder = decoder.saturating_add(lossy.as_ref().map_or(0, |b| block(b.capacity())));
                             part_kept += usize::from(super::split::push(&mut sink, feature, part, lossy.as_deref(), row_decoder, true)?);
@@ -2100,7 +2110,7 @@ impl ParquetSource {
                     }
                 }
             } else {
-                for (k, &r) in rows_idx.iter().enumerate() {
+                for k in 0..wanted {
                     crate::progress::step(1)?;
                     // The stored geometry of a feature that kept only some of its parts.
                     let (mut part, mut lossy) = (false, None);
@@ -2150,7 +2160,7 @@ impl ParquetSource {
                         }
                         values.push(cell);
                     }
-                    let feature = Feature::with_shape(start.saturating_add(r as u64 + 1), geometry, values);
+                    let feature = Feature::with_shape(start.saturating_add(k as u64 + 1), geometry, values);
                     out.matched += 1;
                     let decoder = decoder.saturating_add(lossy.as_ref().map_or(0, |b| block(b.capacity())));
                     part_kept += usize::from(super::split::push(&mut sink, feature, part, lossy.as_deref(), decoder, true)?);
@@ -4893,16 +4903,9 @@ fn write_unconverted_layer_on<W: std::io::Write + Send>(
     let mut ranges: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
     let mut start = 0;
     while start < len {
-        let mut end = start;
-        let mut held = 0usize;
-        let most = write_group_bytes();
-        while end < len && end - start < WRITE_GROUP_ROWS {
-            let more = held.saturating_add(row_size(end));
-            if end > start && more > most {
-                break;
-            }
-            (end, held) = (end + 1, more);
-        }
+        crate::progress::check()?;
+        let end = group_end(start, len, row_size);
+        let held = (start..end).map(row_size).fold(0usize, usize::saturating_add);
         ranges.push((start..end, held));
         start = end;
     }
@@ -5782,27 +5785,130 @@ mod tests {
                 assert!(many == one, "{threads} threads wrote different bytes ({layout:?})");
                 assert_eq!(unfit, unfit1);
             }
-            // Round-trip through ParquetSource::visit_rows (exercises parallel WKB decode above 4096 rows).
+            // Round-trip through `visit_rows_on` with explicit >1 threads (so parallel WKB decode
+            // runs even on a 1-core runner) and compare against 1-thread decode.
             let src = ParquetSource::open_bytes(one, "polys").unwrap();
-            let (back, _) = crate::source::split::materialize(&src).unwrap();
-            assert_eq!(back.features.len(), ds.features.len());
+            let read_with = |threads: usize| -> Vec<Feature> {
+                let mut rows = Vec::new();
+                let mut visit = |f: Feature, _: usize| {
+                    rows.push(f);
+                    Ok(())
+                };
+                let ok_workspace = |_: usize| Ok(());
+                let sink = crate::source::chunk_memory::ReadRows::Whole {
+                    check_workspace: &ok_workspace,
+                    workspace_left: None,
+                    visit: &mut visit,
+                    split: None,
+                };
+                src.visit_rows_on(threads, None, sink, None).unwrap();
+                rows
+            };
+            let serial_rows = read_with(1);
+            let parallel_rows = read_with(4);
+            assert_eq!(parallel_rows.len(), ds.features.len());
+            assert_eq!(parallel_rows, serial_rows);
             if !layout.spatial_order() {
-                assert_eq!(
-                    back.features.row(0).unwrap().values().collect::<Vec<_>>(),
-                    ds.features.row(0).unwrap().values().collect::<Vec<_>>()
-                );
-                assert!(!back.features.row(19).unwrap().has_geometry());
-                assert!(back.features.row(5).unwrap().zm().is_some());
+                assert_eq!(parallel_rows[0].attrs, ds.features.row(0).unwrap().values().collect::<Vec<_>>());
+                assert!(parallel_rows[19].geometry.is_none());
+                assert!(parallel_rows[5].zm.is_some());
             } else {
                 // V2.0 reorders rows spatially along a Hilbert curve; verify null-geometry and Z/M counts match.
-                let null_geoms = back.features.rows().filter(|r| !r.has_geometry()).count();
+                let null_geoms = parallel_rows.iter().filter(|r| r.geometry.is_none()).count();
                 let expected_nulls = ds.features.rows().filter(|r| !r.has_geometry()).count();
                 assert_eq!(null_geoms, expected_nulls);
-                let with_zm = back.features.rows().filter(|r| r.zm().is_some()).count();
+                let with_zm = parallel_rows.iter().filter(|r| r.zm.is_some()).count();
                 let expected_zm = ds.features.rows().filter(|r| r.zm().is_some()).count();
                 assert_eq!(with_zm, expected_zm);
             }
         }
+    }
+
+    #[test]
+    fn visit_rows_parallel_wkb_falls_back_under_tight_workspace_and_scratch() {
+        use crate::{Coord, Dataset, Geometry, Shape, Zm};
+        let fields = vec![Field::new("n", FieldType::Integer)];
+        let mut ds = Dataset::new("polys", GeometryType::Polygon, fields);
+        // More than one 4096-row WKB chunk with Z values so `chunk_bound` exceeds the serial peak.
+        let n = 5_000usize;
+        let zs = vec![10.0; 5];
+        for id in 0..n as u64 {
+            let x = (id % 100) as f64;
+            let y = (id / 100) as f64;
+            let ring =
+                vec![Coord::new(x, y), Coord::new(x + 1.0, y), Coord::new(x + 1.0, y + 1.0), Coord::new(x, y + 1.0), Coord::new(x, y)];
+            let shape = Shape::try_with_zm(Geometry::Polygon(vec![vec![ring]]), Zm::new(Some(zs.clone()), None).unwrap()).unwrap().unwrap();
+            ds.features.push_row(Feature::with_shape(id + 1, Some(shape), vec![Value::Int(id as i64)]));
+        }
+        let mut placing = crate::io::Placing::held();
+        let (bytes, _, _) = write_layer_on(1, &ds, Crs::LonLat, ParquetLayout::default(), &mut placing, Vec::new()).unwrap();
+        let src = ParquetSource::open_bytes(bytes, "polys").unwrap();
+
+        let measure = |threads: usize| -> (Vec<Feature>, usize) {
+            let peak = std::cell::Cell::new(0usize);
+            let mut rows = Vec::new();
+            let check = |bytes: usize| -> Result<()> {
+                peak.set(peak.get().max(bytes));
+                Ok(())
+            };
+            let mut visit = |f: Feature, _: usize| {
+                rows.push(f);
+                Ok(())
+            };
+            let sink = crate::source::chunk_memory::ReadRows::Whole {
+                check_workspace: &check,
+                workspace_left: None,
+                visit: &mut visit,
+                split: None,
+            };
+            src.visit_rows_on(threads, None, sink, None).unwrap();
+            (rows, peak.get())
+        };
+        let (expected, serial_peak) = measure(1);
+        let (parallel_rows, parallel_peak) = measure(4);
+        assert_eq!(expected.len(), n);
+        assert_eq!(parallel_rows, expected);
+        assert!(parallel_peak > serial_peak, "parallel chunk bound ({parallel_peak}) should exceed serial peak ({serial_peak})");
+
+        // 1) Whole-read workspace check capped at `serial_peak`: rejects the 4096-row chunk bound
+        //    (forcing the sequential row-by-row fallback) while allowing single-row decoding.
+        let rejected = std::cell::Cell::new(false);
+        let mut tight_rows = Vec::new();
+        {
+            let check = |bytes: usize| -> Result<()> {
+                if bytes > serial_peak {
+                    rejected.set(true);
+                    return Err(DataError::Format("tight workspace".into()));
+                }
+                Ok(())
+            };
+            let mut visit = |f: Feature, _: usize| {
+                tight_rows.push(f);
+                Ok(())
+            };
+            let sink = crate::source::chunk_memory::ReadRows::Whole {
+                check_workspace: &check,
+                workspace_left: None,
+                visit: &mut visit,
+                split: None,
+            };
+            src.visit_rows_on(4, None, sink, None).unwrap();
+        }
+        assert!(rejected.get(), "tight workspace check must trigger the sequential fallback");
+        assert_eq!(tight_rows, expected);
+
+        // 2) Chunked read (`workspace == None`) under a 1-byte thread_scratch share: forces
+        //    `chunk_bound <= memory::thread_scratch()` to be false and falls back sequentially.
+        let mut chunked_rows = Vec::new();
+        crate::threads::within_share(4, 1, || {
+            let mut visit = |chunk: Vec<Feature>| {
+                chunked_rows.extend(chunk);
+                Ok(())
+            };
+            let chunks = crate::source::chunk_memory::Chunker::new(1 << 20, &mut visit).unwrap();
+            src.visit_rows_on(4, None, crate::source::chunk_memory::ReadRows::Chunks(chunks), None).unwrap();
+        });
+        assert_eq!(chunked_rows, expected);
     }
 
     /// A row group ends at [`WRITE_GROUP_ROWS`] rows or before the row that would take it past

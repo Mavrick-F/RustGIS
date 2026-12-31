@@ -1285,13 +1285,19 @@ mod native {
         }
 
         /// The record of a single-file source (such as a GeoParquet) from the exact bytes already
-        /// read from `path`, recording its provenance hash.
-        pub fn of_bytes(path: &Path, metadata: Option<&std::fs::Metadata>, bytes: &[u8]) -> FileSync {
+        /// read from `path`. Does not touch thread-local provenance; callers computing on a worker
+        /// thread should record the digest on the calling thread via [`FileSync::primary_sha256`]
+        /// and [`crate::provenance::hashed`].
+        pub fn of_bytes(path: &Path, bytes: &[u8]) -> FileSync {
             use sha2::Digest;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let sha256: String = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
-            crate::provenance::hashed(path, metadata, sha256.clone());
             FileSync { every_spelling: false, files: vec![(name, Some(FileStamp { len: bytes.len() as u64, sha256 }))] }
+        }
+
+        /// The SHA-256 digest of the source's primary file, when present in this record.
+        pub fn primary_sha256(&self) -> Option<&str> {
+            self.files.first().and_then(|(_, stamp)| stamp.as_ref()).map(|stamp| stamp.sha256.as_str())
         }
 
         /// Runs `read`, which reads the source at `path`, and returns with its result the files
