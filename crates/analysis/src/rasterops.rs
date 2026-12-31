@@ -1160,16 +1160,17 @@ pub fn line_of_sight(
     Some((target_visible, out))
 }
 
-/// Most cell-point pairs an interpolation weighs on one thread (about a second or two); a run on
-/// several threads may take as many times more, and one that can be cancelled any amount
-/// ([`crate::parallel::work_cap`]).
+/// Most ray steps a nearest-mode viewshed takes, and cell-point pairs an interpolation weighs, on
+/// one thread (each about a second or two); a run on several threads may take as many times more,
+/// and one that can be cancelled any amount ([`crate::parallel::work_cap`]).
+const MAX_VIEWSHED_WORK: usize = 400_000_000;
 pub(crate) const MAX_IDW_WORK: usize = 400_000_000;
 
 /// How a viewshed reads the ground between the observer and a cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Heights {
-    /// Each sightline samples the nearest cell centre at each step along perimeter rays from the
-    /// observer (O(R²) R2 sweep, Franklin & Ray 1994), without interpolating between neighbours.
+    /// Each cell's sightline samples the nearest cell centre at each step, without interpolating
+    /// between neighbours.
     Nearest,
     /// Linear reference-plane interpolation between the two predecessor cells along the sightline
     /// (O(R²) reference-plane sweep, Wang, Robinson & White 2000): smoother, and closer on bulging
@@ -1198,13 +1199,14 @@ impl Heights {
 pub struct Viewshed {
     pub cells: Vec<f32>,
     /// Visible cells seen across ground with no data, taken as hiding nothing there. Under
-    /// [`Heights::Nearest`] this counts cells whose R2 nearest-cell ray crossed no-data; under
+    /// [`Heights::Nearest`] this counts cells whose sightline crossed no-data; under
     /// [`Heights::Bilinear`] it propagates conservatively across both predecessors' dependency
-    /// cone.
+    /// cone (an upper bound on cells whose own sightline crossed no-data).
     pub through_gaps: usize,
-    /// Cells whose reference-plane evaluation, under [`Heights::Bilinear`], depended on a
-    /// nearest-predecessor fallback where one predecessor had no data (propagated conservatively
-    /// across both predecessors' dependency cone). Always 0 under [`Heights::Nearest`].
+    /// Cells whose reference-plane evaluation, under [`Heights::Bilinear`], may have depended on
+    /// a nearest-predecessor fallback where one predecessor had no data (propagated conservatively
+    /// across both predecessors' dependency cone as an upper bound). Always 0 under
+    /// [`Heights::Nearest`].
     pub read_nearest: usize,
 }
 
@@ -1286,6 +1288,118 @@ fn combine_predecessors(a: SweepCell, b: SweepCell, t: f64, near_a: bool) -> Pla
     PlaneInput { slope, gap_in: ((a.flags | b.flags) & SWEEP_HAS_GAP) != 0, rn_in: ((a.flags | b.flags) & SWEEP_READ_NEAREST) != 0 }
 }
 
+/// The ray steps a nearest-mode viewshed from `(oc, or)` takes over the window `cols` × `rows`
+/// (inclusive): for each cell no farther than `radius_m`, its ray's steps, the larger of its
+/// column and row offsets.
+fn viewshed_nearest_ray_steps(observer: (i64, i64), cols: (i64, i64), rows: (i64, i64), cell: (f64, f64), radius_m: f64) -> u128 {
+    let ((oc, or), (left, right), (first, last), (cx, cy)) = (observer, cols, rows, cell);
+    let up_to = |n: i128, a: i128| -> i128 {
+        if n < 0 {
+            0
+        } else if n <= a {
+            (n + 1) * a
+        } else {
+            (a + 1) * a + (n * (n + 1) - a * (a + 1)) / 2
+        }
+    };
+    let span = (oc - left).max(right - oc);
+    let mut total: i128 = 0;
+    for row in first..=last {
+        let dr = row - or;
+        if (dr as f64 * cy).abs() > radius_m {
+            continue;
+        }
+        let k = viewshed_row_reach(dr, span, cx, cy, radius_m) as i64;
+        let (west, east) = (i128::from(oc - (oc - k).max(left)), i128::from((oc + k).min(right) - oc));
+        let a = i128::from(dr.abs());
+        total += up_to(west, a) + up_to(east, a) - a;
+    }
+    u128::try_from(total).unwrap_or(u128::MAX)
+}
+
+/// Per-cell exact sightline viewshed for [`Heights::Nearest`], bounded by [`MAX_VIEWSHED_WORK`]
+/// in non-stoppable runs.
+fn viewshed_nearest_on(
+    threads: Option<usize>,
+    r: &Raster,
+    b: usize,
+    observer: (i64, i64),
+    z0: f64,
+    cell_radius: (f64, f64, f64),
+    window: ((i64, i64), (i64, i64)),
+) -> Result<Viewshed, String> {
+    let ((oc, or), (cx, cy, radius_m), ((left, right), (first, last))) = (observer, cell_radius, window);
+    let ray_work =
+        usize::try_from(viewshed_nearest_ray_steps((oc, or), (left, right), (first, last), (cx, cy), radius_m)).unwrap_or(usize::MAX);
+    let rows = usize::try_from(last - first + 1).unwrap_or(0);
+    let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(rows, ray_work, 0));
+    let cap = crate::parallel::work_cap(MAX_VIEWSHED_WORK, threads);
+    if ray_work > cap {
+        let corner = ((oc.max(r.width as i64 - 1 - oc)) as f64 * cx).hypot((or.max(r.height as i64 - 1 - or)) as f64 * cy);
+        let (what, fix) = if radius_m >= corner {
+            ("the whole raster", "give a radius to cover only part of it")
+        } else {
+            ("the radius", "use a smaller radius")
+        };
+        return Err(format!(
+            "{what} takes up to {ray_work} ray steps in nearest mode, more than the {cap} this computer takes on {threads} thread(s); {fix} or use bilinear heights{}",
+            crate::parallel::UNCAPPED_HINT
+        ));
+    }
+    let w = r.width as usize;
+    let inv_2r = 1.0 / (2.0 * SIGHT_RADIUS_M);
+    let mut out = new_band(w, r.height as usize, NODATA)?;
+    let window = out.chunks_mut(w).skip(usize::try_from(first).unwrap_or(0)).take(rows);
+    let through_gaps = std::sync::atomic::AtomicUsize::new(0);
+    crate::control::begin(rows);
+    crate::parallel::for_each_row(window, threads, crate::control::Pace::default, |pace, i, line: &mut [f32]| {
+        let row = first + i as i64;
+        for col in left..=right {
+            let (dx, dy) = ((col - oc) as f64 * cx, (row - or) as f64 * cy);
+            let dist = dx.hypot(dy);
+            if dist > radius_m {
+                continue;
+            }
+            let Some(zt) = r.value(b, col, row) else { continue };
+            if dist == 0.0 {
+                if let Some(o) = line.get_mut(col as usize) {
+                    *o = 1.0;
+                }
+                continue;
+            }
+            let target = (f64::from(zt) - dist * (dist * inv_2r) - z0) / dist;
+            let steps = ((col - oc).abs().max((row - or).abs())) as usize;
+            if pace.stop(steps) {
+                return;
+            }
+            let mut visible = true;
+            let mut gap = false;
+            let (dc, dr) = (col - oc, row - or);
+            let along = |o: i64, d: i64, s: usize| o as f64 + (d * s as i64) as f64 / steps as f64;
+            for s in 1..steps {
+                let t = s as f64 / steps as f64;
+                let (c, rr) = (along(oc, dc, s), along(or, dr, s));
+                let Some(zi) = r.value(b, c.round() as i64, rr.round() as i64).map(f64::from) else {
+                    gap = true;
+                    continue;
+                };
+                let di = dist * t;
+                if (zi - di * (di * inv_2r) - z0) / di > target {
+                    visible = false;
+                    break;
+                }
+            }
+            if gap && visible {
+                through_gaps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(o) = line.get_mut(col as usize) {
+                *o = if visible { 1.0 } else { 0.0 };
+            }
+        }
+    })?;
+    Ok(Viewshed { cells: out, through_gaps: through_gaps.into_inner(), read_nearest: 0 })
+}
+
 /// Evaluates one cell against its reference-plane input `plane`, updating the output pixel,
 /// counters, and returning the new [`SweepCell`] to propagate outward.
 #[inline]
@@ -1358,6 +1472,9 @@ fn viewshed_on(
     let rad_r = (radius_m / cy).ceil() as i64;
     let (first, last) = (or.saturating_sub(rad_r).max(0), or.saturating_add(rad_r).min(r.height as i64 - 1));
     let (left, right) = (oc.saturating_sub(rad_c).max(0), oc.saturating_add(rad_c).min(r.width as i64 - 1));
+    if heights == Heights::Nearest {
+        return viewshed_nearest_on(threads, r, b, (oc, or), z0, (cx, cy, radius_m), ((left, right), (first, last)));
+    }
 
     let max_e = viewshed_row_reach(0, right - oc, cx, cy, radius_m);
     let max_w = viewshed_row_reach(0, oc - left, cx, cy, radius_m);
@@ -1384,20 +1501,14 @@ fn viewshed_on(
     let mut pace = crate::control::Pace::default();
     crate::control::check()?;
 
-    // Progress counts 1 unit for the observer + cardinal axes, 1 per quadrant work unit (rows in
-    // bilinear reference-plane mode, perimeter rays in nearest R2 mode), and 1 per non-empty
-    // quadrant for `for_each_row`'s per-item advance (so 1-row/1-col rasters still report progress
-    // and work units are not double-counted).
+    // Progress counts 1 unit for the observer + cardinal axes, 1 per quadrant row, and 1 per
+    // non-empty quadrant for `for_each_row`'s per-item advance (so 1-row/1-col rasters still
+    // report progress and work units are not double-counted).
     let q_count_est = usize::from(max_s > 0 && max_e > 0)
         + usize::from(max_s > 0 && max_w > 0)
         + usize::from(max_n > 0 && max_e > 0)
         + usize::from(max_n > 0 && max_w > 0);
-    let q_work_units = if heights == Heights::Nearest {
-        let rays = |dr: usize, dc: usize| if dr > 0 && dc > 0 { dr + dc - 1 } else { 0 };
-        rays(max_s, max_e) + rays(max_s, max_w) + rays(max_n, max_e) + rays(max_n, max_w)
-    } else {
-        (if max_e > 0 { max_n + max_s } else { 0 }) + (if max_w > 0 { max_n + max_s } else { 0 })
-    };
+    let q_work_units = (if max_e > 0 { max_n + max_s } else { 0 }) + (if max_w > 0 { max_n + max_s } else { 0 });
     crate::control::begin(1 + q_work_units + q_count_est);
 
     // Sweep the four cardinal axes outward from the observer (O(R) total).
@@ -1414,7 +1525,7 @@ fn viewshed_on(
             let idx = row * w + col;
             let dist = step as f64 * step_m;
             let drop = drop_of(dist, 0.0);
-            let inv_m = if heights == Heights::Nearest { 1.0 / dist } else { 1.0 / step as f64 };
+            let inv_m = 1.0 / step as f64;
             let plane = PlaneInput { slope: prev.slope, gap_in: (prev.flags & SWEEP_HAS_GAP) != 0, rn_in: false };
             let cell = eval_viewshed_cell(r, band_data.get(idx).copied(), inv_m, drop + z0, plane, out.get_mut(idx), &mut axis_counts);
             axis.push(cell);
@@ -1467,141 +1578,74 @@ fn viewshed_on(
 
     let approx_cells = (max_n + max_s).saturating_mul(max_e + max_w);
     let q_count = quadrants.len();
-    let scratch_bytes = if heights == Heights::Nearest {
-        0
-    } else {
-        2usize.saturating_mul(max_e.max(max_w).saturating_add(1)).saturating_mul(std::mem::size_of::<SweepCell>())
-    };
+    let scratch_bytes = 2usize.saturating_mul(max_e.max(max_w).saturating_add(1)).saturating_mul(std::mem::size_of::<SweepCell>());
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(q_count, approx_cells, scratch_bytes)).min(q_count.max(1));
     let (through_gaps, read_nearest) =
         (std::sync::atomic::AtomicUsize::new(axis_counts.through_gaps), std::sync::atomic::AtomicUsize::new(axis_counts.read_nearest));
-    crate::parallel::for_each_row(quadrants.into_iter(), threads, crate::control::Pace::default, |pace, _, mut q| {
+    crate::parallel::for_each_row(quadrants.into_iter(), threads, crate::control::Pace::default, |pace, _, q| {
         let mut local = SweepCounts::default();
-        if heights == Heights::Nearest {
-            // O(R²) R2 perimeter-ray sweep (Franklin & Ray 1994): cast one ray to each perimeter
-            // cell of the quadrant's bounding box, sampling the nearest cell at every step.
-            let max_dr = q.rows.len();
-            let max_dc = q.max_dc;
-            let mut trace_ray = |p_dc: usize, p_dr: usize| -> bool {
-                let steps = p_dc.max(p_dr);
-                if pace.stop(steps) {
-                    return false;
-                }
-                let mut max_slope = f64::NEG_INFINITY;
-                let mut gap = false;
-                for s in 1..=steps {
-                    let dc = (p_dc * s + steps / 2) / steps;
-                    let dr = (p_dr * s + steps / 2) / steps;
-                    let (dx, dy) = (dc as f64 * cx, dr as f64 * cy);
-                    let d = if use_sq { (dx * dx + dy * dy).sqrt() } else { dx.hypot(dy) };
-                    if d > radius_m {
-                        break;
-                    }
-                    let col_u = if q.col_east { oc_u + dc } else { oc_u - dc };
-                    let row_u = (or + q.row_step * dr as i64) as usize;
-                    let Some(zt) = band_data.get(row_u * w + col_u).copied().filter(|v| r.is_valid(*v)) else {
-                        gap = true;
-                        continue;
-                    };
-                    let drop = d * (d * inv_2r);
-                    let slope = (f64::from(zt) - drop - z0) / d;
-                    let visible = slope >= max_slope;
-                    if slope > max_slope {
-                        max_slope = slope;
-                    }
-                    if dc >= 1 && dr >= 1 {
-                        let out_idx = if q.col_east { dc - 1 } else { oc_u - dc };
-                        if let Some(o) = q.rows.get_mut(dr - 1).and_then(|row| row.get_mut(out_idx))
-                            && o.to_bits() == NODATA.to_bits()
-                        {
-                            *o = if visible { 1.0 } else { 0.0 };
-                            if gap && visible {
-                                local.through_gaps += 1;
-                            }
-                        }
-                    }
-                }
-                crate::control::advance(1);
-                true
-            };
-            let mut stopped = false;
-            for p_dr in 1..=max_dr {
-                if !trace_ray(max_dc, p_dr) {
-                    stopped = true;
-                    break;
-                }
+        let mut prev: Vec<SweepCell> = q.horiz.to_vec();
+        let mut curr: Vec<SweepCell> = vec![SweepCell::OBSERVER; q.max_dc + 1];
+        let total_rows = q.rows.len();
+        for (idx_r, out_half) in q.rows.into_iter().enumerate() {
+            let dr = idx_r + 1;
+            let row_max_dc = viewshed_row_reach(dr as i64, q.max_dc as i64, cx, cy, radius_m);
+            if row_max_dc == 0 {
+                crate::control::advance(total_rows - idx_r);
+                break;
             }
-            if !stopped {
-                for p_dc in (1..max_dc).rev() {
-                    if !trace_ray(p_dc, max_dr) {
-                        break;
-                    }
-                }
+            if pace.stop(row_max_dc) {
+                return;
             }
-        } else {
-            let mut prev: Vec<SweepCell> = q.horiz.to_vec();
-            let mut curr: Vec<SweepCell> = vec![SweepCell::OBSERVER; q.max_dc + 1];
-            let total_rows = q.rows.len();
-            for (idx_r, out_half) in q.rows.into_iter().enumerate() {
-                let dr = idx_r + 1;
-                let row_max_dc = viewshed_row_reach(dr as i64, q.max_dc as i64, cx, cy, radius_m);
-                if row_max_dc == 0 {
-                    crate::control::advance(total_rows - idx_r);
-                    break;
-                }
-                if pace.stop(row_max_dc) {
-                    return;
-                }
-                let row_u = (or + q.row_step * dr as i64) as usize;
-                let src_row = band_data.get(row_u * w..(row_u + 1) * w).unwrap_or(&[]);
-                let dy = dr as f64 * cy;
-                let dy_sq = dy * dy;
-                curr[0] = q.vert.get(dr).copied().unwrap_or(SweepCell::OBSERVER);
+            let row_u = (or + q.row_step * dr as i64) as usize;
+            let src_row = band_data.get(row_u * w..(row_u + 1) * w).unwrap_or(&[]);
+            let dy = dr as f64 * cy;
+            let dy_sq = dy * dy;
+            curr[0] = q.vert.get(dr).copied().unwrap_or(SweepCell::OBSERVER);
 
-                // Part 1: dc < dr (octant closer to the vertical axis; both predecessors in `prev`).
-                let inv_dr = 1.0 / dr as f64;
-                let steep_end = row_max_dc.min(dr - 1);
-                for dc in 1..=steep_end {
-                    let (a, b_cell) = (prev[dc], prev[dc - 1]);
-                    let plane = combine_predecessors(a, b_cell, dc as f64 * inv_dr, 2 * dc <= dr);
-                    let col_u = if q.col_east { oc_u + dc } else { oc_u - dc };
-                    let out_idx = if q.col_east { dc - 1 } else { oc_u - dc };
-                    let dx = dc as f64 * cx;
-                    let drop = if use_sq { (dx * dx + dy_sq) * inv_2r } else { drop_of(dx, dy) };
-                    curr[dc] =
-                        eval_viewshed_cell(r, src_row.get(col_u).copied(), inv_dr, drop + z0, plane, out_half.get_mut(out_idx), &mut local);
-                }
-
-                // Part 2: dc == dr (diagonal; single predecessor `prev[dr - 1]`).
-                if dr <= row_max_dc {
-                    let a = prev[dr - 1];
-                    let col_u = if q.col_east { oc_u + dr } else { oc_u - dr };
-                    let out_idx = if q.col_east { dr - 1 } else { oc_u - dr };
-                    let dx = dr as f64 * cx;
-                    let drop = if use_sq { (dx * dx + dy_sq) * inv_2r } else { drop_of(dx, dy) };
-                    let plane =
-                        PlaneInput { slope: a.slope, gap_in: (a.flags & SWEEP_HAS_GAP) != 0, rn_in: (a.flags & SWEEP_READ_NEAREST) != 0 };
-                    curr[dr] =
-                        eval_viewshed_cell(r, src_row.get(col_u).copied(), inv_dr, drop + z0, plane, out_half.get_mut(out_idx), &mut local);
-                }
-
-                // Part 3: dc > dr (octant closer to the horizontal axis; predecessors `curr[dc - 1]` and `prev[dc - 1]`).
-                let dr_f = dr as f64;
-                for dc in (dr + 1)..=row_max_dc {
-                    let (a, b_cell) = (curr[dc - 1], prev[dc - 1]);
-                    let inv_dc = 1.0 / dc as f64;
-                    let plane = combine_predecessors(a, b_cell, dr_f * inv_dc, 2 * dr <= dc);
-                    let col_u = if q.col_east { oc_u + dc } else { oc_u - dc };
-                    let out_idx = if q.col_east { dc - 1 } else { oc_u - dc };
-                    let dx = dc as f64 * cx;
-                    let drop = if use_sq { (dx * dx + dy_sq) * inv_2r } else { drop_of(dx, dy) };
-                    curr[dc] =
-                        eval_viewshed_cell(r, src_row.get(col_u).copied(), inv_dc, drop + z0, plane, out_half.get_mut(out_idx), &mut local);
-                }
-
-                std::mem::swap(&mut prev, &mut curr);
-                crate::control::advance(1);
+            // Part 1: dc < dr (octant closer to the vertical axis; both predecessors in `prev`).
+            let inv_dr = 1.0 / dr as f64;
+            let steep_end = row_max_dc.min(dr - 1);
+            for dc in 1..=steep_end {
+                let (a, b_cell) = (prev[dc], prev[dc - 1]);
+                let plane = combine_predecessors(a, b_cell, dc as f64 * inv_dr, 2 * dc <= dr);
+                let col_u = if q.col_east { oc_u + dc } else { oc_u - dc };
+                let out_idx = if q.col_east { dc - 1 } else { oc_u - dc };
+                let dx = dc as f64 * cx;
+                let drop = if use_sq { (dx * dx + dy_sq) * inv_2r } else { drop_of(dx, dy) };
+                curr[dc] =
+                    eval_viewshed_cell(r, src_row.get(col_u).copied(), inv_dr, drop + z0, plane, out_half.get_mut(out_idx), &mut local);
             }
+
+            // Part 2: dc == dr (diagonal; single predecessor `prev[dr - 1]`).
+            if dr <= row_max_dc {
+                let a = prev[dr - 1];
+                let col_u = if q.col_east { oc_u + dr } else { oc_u - dr };
+                let out_idx = if q.col_east { dr - 1 } else { oc_u - dr };
+                let dx = dr as f64 * cx;
+                let drop = if use_sq { (dx * dx + dy_sq) * inv_2r } else { drop_of(dx, dy) };
+                let plane =
+                    PlaneInput { slope: a.slope, gap_in: (a.flags & SWEEP_HAS_GAP) != 0, rn_in: (a.flags & SWEEP_READ_NEAREST) != 0 };
+                curr[dr] =
+                    eval_viewshed_cell(r, src_row.get(col_u).copied(), inv_dr, drop + z0, plane, out_half.get_mut(out_idx), &mut local);
+            }
+
+            // Part 3: dc > dr (octant closer to the horizontal axis; predecessors `curr[dc - 1]` and `prev[dc - 1]`).
+            let dr_f = dr as f64;
+            for dc in (dr + 1)..=row_max_dc {
+                let (a, b_cell) = (curr[dc - 1], prev[dc - 1]);
+                let inv_dc = 1.0 / dc as f64;
+                let plane = combine_predecessors(a, b_cell, dr_f * inv_dc, 2 * dr <= dc);
+                let col_u = if q.col_east { oc_u + dc } else { oc_u - dc };
+                let out_idx = if q.col_east { dc - 1 } else { oc_u - dc };
+                let dx = dc as f64 * cx;
+                let drop = if use_sq { (dx * dx + dy_sq) * inv_2r } else { drop_of(dx, dy) };
+                curr[dc] =
+                    eval_viewshed_cell(r, src_row.get(col_u).copied(), inv_dc, drop + z0, plane, out_half.get_mut(out_idx), &mut local);
+            }
+
+            std::mem::swap(&mut prev, &mut curr);
+            crate::control::advance(1);
         }
         if local.through_gaps > 0 {
             through_gaps.fetch_add(local.through_gaps, std::sync::atomic::Ordering::Relaxed);
@@ -5282,8 +5326,8 @@ mod tests {
         let obs_gap = gap_dem.transformer().to_lonlat(gt_gap.to_world(0.5, 0.5)).unwrap_or_else(|| panic!("no obs"));
         let near_gap = viewshed(&gap_dem, 0, obs_gap, 2.0, 20.0, Heights::Nearest).unwrap_or_else(|e| panic!("{e}"));
         let bili_gap = viewshed(&gap_dem, 0, obs_gap, 2.0, 20.0, Heights::Bilinear).unwrap_or_else(|e| panic!("{e}"));
-        // In nearest (R2) mode, only rays actually crossing (2,0) count as `through_gaps`, not
-        // the wide bilinear dependency cone (and `read_nearest` is always 0).
+        // In nearest mode, only cells whose nearer-predecessor chain crosses (2,0) count as
+        // `through_gaps`, not the wide bilinear dependency cone (and `read_nearest` is always 0).
         assert_eq!(near_gap.read_nearest, 0);
         assert!(
             near_gap.through_gaps >= 7 && near_gap.through_gaps < bili_gap.through_gaps,
@@ -5292,6 +5336,68 @@ mod tests {
             bili_gap.through_gaps
         );
         assert!(bili_gap.read_nearest > 0);
+    }
+
+    /// Nearest-mode viewsheds on a narrow window refuse work past `MAX_VIEWSHED_WORK` in
+    /// non-stoppable runs (before allocating the output raster), while bilinear mode completes.
+    #[test]
+    fn nearest_viewshed_refuses_work_past_cap_on_one_thread() {
+        let (w, h) = (30_000u32, 2u32);
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let dem = Raster::new("narrow", w, h, vec![vec![0.0; (w * h) as usize]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let obs = dem.transformer().to_lonlat(gt.to_world(0.5, 0.5)).unwrap_or_else(|| panic!("no obs"));
+        let err = viewshed_on(Some(1), &dem, 0, obs, 2.0, 1e6, Heights::Nearest).unwrap_err();
+        assert!(err.contains("ray steps in nearest mode"), "{err}");
+        let bili = viewshed_on(Some(1), &dem, 0, obs, 2.0, 1e6, Heights::Bilinear).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(bili.cells.len(), (w * h) as usize);
+    }
+
+    /// Visibility and `through_gaps` of cells within `max_radius` are invariant to increasing
+    /// `max_radius` in both `Nearest` and `Bilinear` modes (regression test against perimeter-ray
+    /// radius dependence on a 3×6 DEM with a 100 m obstacle at `(0,2)`, observer `(0,0)`, target
+    /// `(1,4)` at radius 4.5 m vs 6 m).
+    #[test]
+    fn viewshed_visibility_is_invariant_to_max_radius() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 6.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut data = vec![0.0f32; 3 * 6];
+        data[2 * 3] = 100.0; // obstacle at (col=0, row=2)
+        let dem =
+            Raster::new("dem", 3, 6, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap_or_else(|e| panic!("{e}"));
+        let obs = dem.transformer().to_lonlat(gt.to_world(0.5, 0.5)).unwrap_or_else(|| panic!("no obs"));
+        for heights in [Heights::Nearest, Heights::Bilinear] {
+            let short = viewshed(&dem, 0, obs, 2.0, 4.5, heights).unwrap_or_else(|e| panic!("{e}"));
+            let long = viewshed(&dem, 0, obs, 2.0, 6.0, heights).unwrap_or_else(|e| panic!("{e}"));
+            let target = 4 * 3 + 1; // (col=1, row=4), distance sqrt(17) ≈ 4.12 m <= 4.5 m
+            assert_ne!(short.cells[target].to_bits(), NODATA.to_bits(), "{heights:?}: target should be within 4.5 m");
+            assert_eq!(short.cells[target], long.cells[target], "{heights:?}: target visibility must not depend on max_radius");
+            for (idx, (&s, &l)) in short.cells.iter().zip(long.cells.iter()).enumerate() {
+                if s.to_bits() != NODATA.to_bits() {
+                    assert_eq!(s.to_bits(), l.to_bits(), "{heights:?}: cell {idx} changed with max_radius");
+                }
+            }
+        }
+
+        // Also check `through_gaps` invariance when the obstacle is no-data instead of terrain.
+        let mut gap_data = vec![0.0f32; 3 * 6];
+        gap_data[2 * 3] = -9999.0; // no-data at (col=0, row=2)
+        let gap_dem = Raster::new("gap", 3, 6, vec![gap_data], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32")
+            .unwrap_or_else(|e| panic!("{e}"));
+        for heights in [Heights::Nearest, Heights::Bilinear] {
+            let short = viewshed(&gap_dem, 0, obs, 2.0, 4.5, heights).unwrap_or_else(|e| panic!("{e}"));
+            let long = viewshed(&gap_dem, 0, obs, 2.0, 6.0, heights).unwrap_or_else(|e| panic!("{e}"));
+            assert!(
+                long.through_gaps >= short.through_gaps,
+                "{heights:?}: longer radius must not lose through_gaps ({} vs {})",
+                short.through_gaps,
+                long.through_gaps
+            );
+            for (idx, (&s, &l)) in short.cells.iter().zip(long.cells.iter()).enumerate() {
+                if s.to_bits() != NODATA.to_bits() {
+                    assert_eq!(s.to_bits(), l.to_bits(), "{heights:?}: gap cell {idx} changed with max_radius");
+                }
+            }
+        }
     }
 
     /// Progress is reported and reaches completion even on 1-row and 1-column rasters (where there
@@ -5359,18 +5465,18 @@ mod tests {
         let transform = GeoTransform { origin_x: 0.0, origin_y: 45.0, pixel_width: 0.0003, pixel_height: -0.0003 };
         let dem = Raster::new("dem", w, h, vec![data], transform, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32")
             .unwrap_or_else(|e| panic!("{e}"));
-        // Visible, hidden and no-data cells, as one thread gives them, with exact no-data counts
-        // and non-trivial visible/hidden splits, plus bit-identical multi-thread parity.
-        for (at, radius, expected_nodata) in [(Coord::new(0.012, 44.990), 500.0, 5318), (Coord::new(0.003, 44.985), 5_000.0, 65)] {
+        // Visible, hidden and no-data cells, as one thread gives them, pinned to exact counts,
+        // plus bit-identical multi-thread parity.
+        for (at, radius, expected) in
+            [(Coord::new(0.012, 44.990), 500.0, [207, 775, 5318]), (Coord::new(0.003, 44.985), 5_000.0, [185, 6050, 65])]
+        {
             let one_run = viewshed_on(Some(1), &dem, 0, at, 2.0, radius, Heights::Nearest).unwrap_or_else(|e| panic!("{e}"));
             // Cells seen across the DEM's no-data cells are counted; nearest heights read no
             // neighbours, so none falls back.
             assert!(one_run.through_gaps > 0 && one_run.read_nearest == 0, "radius {radius}: {}", one_run.through_gaps);
             let one = &one_run.cells;
             let counts = [1.0, 0.0, NODATA].map(|k| one.iter().filter(|v| v.to_bits() == k.to_bits()).count());
-            assert_eq!(counts[2], expected_nodata, "radius {radius}: {counts:?}");
-            assert_eq!(counts.iter().sum::<usize>(), (w * h) as usize, "radius {radius}: {counts:?}");
-            assert!(counts[0] > 150 && counts[1] > 700, "radius {radius}: {counts:?}");
+            assert_eq!(counts, expected, "radius {radius}: {counts:?}");
             // Bilinear heights read next to the no-data cells, so some cells take a nearest height.
             let bilinear = viewshed_on(Some(1), &dem, 0, at, 2.0, radius, Heights::Bilinear).unwrap_or_else(|e| panic!("{e}"));
             assert!(bilinear.through_gaps > 0 && bilinear.read_nearest > 0, "radius {radius}: {}", bilinear.read_nearest);
@@ -6027,10 +6133,10 @@ mod tests {
         let k = 1e-5;
         let dome = dem(&|x, y| 500.0 - k * (x * x + y * y));
         let edge = (10.0 / (k + 1.0 / (2.0 * SIGHT_RADIUS_M))).sqrt();
-        for heights in [Heights::Nearest, Heights::Bilinear] {
-            let (bad, counted) = wrong(&dome, 10.0, heights, &|_, _, d| before(d, edge));
-            assert!(bad == 0 && counted > 20_000, "dome, {heights:?}: {bad} of {counted} wrong");
-        }
+        let (bad, counted) = wrong(&dome, 10.0, Heights::Bilinear, &|_, _, d| before(d, edge));
+        assert!(bad == 0 && counted > 20_000, "dome, bilinear: {bad} of {counted} wrong");
+        let (bad_nearest, _) = wrong(&dome, 10.0, Heights::Nearest, &|_, _, d| before(d, edge));
+        assert!(bad_nearest > 0, "nearest heights hide some of the dome just inside its horizon");
 
         // A wall 1 m high, a column of cells 20 cells (about 600 m) east of an eye 2 m up: beyond it,
         // a cell is hidden while the line from the eye over the wall's top passes above it, and
