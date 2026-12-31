@@ -4584,7 +4584,8 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
         language_menu(app, ui);
         worldview_menu(app, ui);
     });
-    group(ui, "Start-up", |ui| {
+    let startup_caption = if app.embedded { "This Session Only" } else { "Start-up" };
+    group_as(ui, "Start-up", startup_caption, |ui| {
         if !app.embedded {
             start_project_menu(app, ui);
         }
@@ -4952,7 +4953,7 @@ fn start_project_menu(app: &mut RustGisApp, ui: &mut Ui) {
         "What RustGIS opens with: the World Atlas sample or a blank map."
     };
     big_menu(ui, app, "map", &label, tip, move |ui, app| {
-        ui.label(tl!("Applies the next time RustGIS starts."));
+        ui.label(tl!("The saved choice is the default for the next launch."));
         ui.separator();
         for (w, name) in [(StartWith::Sample, tl!("World Atlas")), (StartWith::Blank, tl!("Blank Map"))] {
             if choice_row(ui, with == w, name).clicked() {
