@@ -4889,21 +4889,70 @@ fn materialize_copy(
         // after (only its footer is read to open it). One that opens otherwise than `src` did was
         // replaced meanwhile, and one that fails to open or read is copied as before; each is
         // copied through `src`, with no record.
-        let (read, files) = rustgis_data::sync::FileSync::around(Path::new(path), || {
-            let Ok(again) = rustgis_data::source::open_path(Path::new(path), parquet_layer(p, path)) else {
-                return (materialize(src), Unrecorded::Unread);
-            };
-            // The layer's name may be its own, not the file's.
-            let mut info = again.info().clone();
-            info.name.clone_from(&src.info().name);
-            if info != *src.info() || again.coord_crs() != src.coord_crs() {
-                return (materialize(src), Unrecorded::Changed);
-            }
-            match materialize(again.as_ref()) {
-                Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => (materialize(src), Unrecorded::Unread),
-                read => (read, Unrecorded::No),
-            }
-        })?;
+        // When the file fits comfortably in scratch memory and we have multiple threads, read its
+        // bytes once and hash them in parallel with decoding the exact same immutable bytes: no
+        // TOCTOU race and the SHA-256 pass overlaps with Parquet decoding.
+        let overlap_limit = rustgis_data::memory::thread_scratch().min(64 << 20) as u64;
+        let overlap_bytes = (parquet_layer(p, path).is_none() && rustgis_data::threads::max() > 1)
+            .then(|| {
+                let mut file = std::fs::File::open(path).ok()?;
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() || meta.len() > overlap_limit {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(usize::try_from(meta.len()).ok()?).ok()?;
+                std::io::Read::read_to_end(&mut file, &mut buf).ok()?;
+                Some((std::sync::Arc::new(buf), Some(meta)))
+            })
+            .flatten();
+        let (read, files) = if let Some((bytes, meta)) = overlap_bytes {
+            use rustgis_data::source::FeatureSource as _;
+            let shared = rustgis_data::source::Shared(std::sync::Arc::clone(&bytes));
+            let name = src.info().name.as_str();
+            let (read_res, hash_res) = std::thread::scope(|scope| {
+                let hash_handle = std::thread::Builder::new()
+                    .spawn_scoped(scope, || rustgis_data::sync::FileSync::of_bytes(Path::new(path), meta.as_ref(), &bytes));
+                let read_res = match rustgis_data::source::parquet::ParquetSource::open_shared(shared, name) {
+                    Ok(again) => {
+                        let mut info = again.info().clone();
+                        info.name.clone_from(&src.info().name);
+                        if info != *src.info() || again.coord_crs() != src.coord_crs() {
+                            (materialize(src), Unrecorded::Changed)
+                        } else {
+                            match materialize(&again) {
+                                Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => (materialize(src), Unrecorded::Unread),
+                                read => (read, Unrecorded::No),
+                            }
+                        }
+                    }
+                    Err(_) => (materialize(src), Unrecorded::Unread),
+                };
+                let hash_res = match hash_handle.map(std::thread::ScopedJoinHandle::join) {
+                    Ok(Ok(sync)) => Some(sync),
+                    Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                    Err(_) => Some(rustgis_data::sync::FileSync::of_bytes(Path::new(path), meta.as_ref(), &bytes)),
+                };
+                (read_res, hash_res)
+            });
+            (read_res, hash_res)
+        } else {
+            rustgis_data::sync::FileSync::around(Path::new(path), || {
+                let Ok(again) = rustgis_data::source::open_path(Path::new(path), parquet_layer(p, path)) else {
+                    return (materialize(src), Unrecorded::Unread);
+                };
+                // The layer's name may be its own, not the file's.
+                let mut info = again.info().clone();
+                info.name.clone_from(&src.info().name);
+                if info != *src.info() || again.coord_crs() != src.coord_crs() {
+                    return (materialize(src), Unrecorded::Changed);
+                }
+                match materialize(again.as_ref()) {
+                    Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => (materialize(src), Unrecorded::Unread),
+                    read => (read, Unrecorded::No),
+                }
+            })?
+        };
         let (read, unrecorded) = read;
         let (ds, mut report) = read?;
         let unread = format!(
