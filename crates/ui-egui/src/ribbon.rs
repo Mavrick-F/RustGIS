@@ -4940,11 +4940,13 @@ fn start_project_menu(app: &mut RustGisApp, ui: &mut Ui) {
     let label = format!("{}\n{current}", tl!("Start With"));
     let files = app.opens_files();
     let tip = if files {
-        "What RustGIS opens with: the World Atlas sample, a blank map, a project you choose, or the last project opened or saved."
+        "What RustGIS opens the next time it starts: the World Atlas sample, a blank map, a project you choose, or the last project opened or saved."
     } else {
-        "What RustGIS opens with: the World Atlas sample or a blank map."
+        "What RustGIS opens the next time it starts: the World Atlas sample or a blank map."
     };
     big_menu(ui, app, "map", &label, tip, move |ui, app| {
+        ui.label(tl!("Applies the next time RustGIS starts."));
+        ui.separator();
         for (w, name) in [(StartWith::Sample, tl!("World Atlas")), (StartWith::Blank, tl!("Blank Map"))] {
             if choice_row(ui, with == w, name).clicked() {
                 let _ = app.run("ui.startup", json!({"project": w.json()}));
