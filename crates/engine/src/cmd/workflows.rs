@@ -4626,8 +4626,9 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
             return Ok(m);
         }
         // Ground with no data hides nothing, and bilinear heights read the nearest cell beside
-        // it: said, with how many cells it touched. Rays that don't cross the raster's east–west
-        // edge, said too.
+        // it: said, with how many cells it touched (in bilinear mode the reference-plane sweep
+        // propagates these flags conservatively across predecessor dependencies). Rays that don't
+        // cross the raster's east–west edge, said too.
         let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
             if seam {
                 s.notify(
