@@ -4584,7 +4584,14 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
         language_menu(app, ui);
         worldview_menu(app, ui);
     });
-    group(ui, "Start-up", |ui| start_project_menu(app, ui));
+    group(ui, "Start-up", |ui| {
+        if !app.embedded {
+            start_project_menu(app, ui);
+        }
+        start_projection_menu(app, ui);
+        start_extent_menu(app, ui);
+        start_basemap_menu(app, ui);
+    });
     group(ui, "Zoom", |ui| {
         point_scale_menu(app, ui);
         scale_list_menu(app, ui);
@@ -4985,9 +4992,6 @@ fn start_project_menu(app: &mut RustGisApp, ui: &mut Ui) {
             }
         }
     });
-    start_projection_menu(app, ui);
-    start_extent_menu(app, ui);
-    start_basemap_menu(app, ui);
 }
 
 /// Settings › Start-up › Basemap: what new maps are drawn on, and the blank one's paper colour.
@@ -7511,6 +7515,17 @@ mod tests {
         );
         h.run();
         h
+    }
+
+    #[test]
+    fn start_with_is_hidden_in_an_embedded_view() {
+        let mut h = tab_harness(RustGisApp::with_sample(), settings_tab);
+        assert!(h.query_by_label_contains("Start With").is_some(), "the normal app offers the startup choice");
+
+        h.state_mut().embedded = true;
+        h.run();
+        assert!(h.query_by_label_contains("Start With").is_none(), "an embedded app cannot save a startup project");
+        assert!(h.query_by_label_contains("Projection").is_some(), "the other startup controls remain available");
     }
 
     /// The Display Filters box is the selected layer's: its own filter, or what was typed for it,
