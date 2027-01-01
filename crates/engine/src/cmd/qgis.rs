@@ -407,8 +407,8 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
         if needs_placeholder {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             if let Err(error) = &result {
-                let source_failure = super::arcgis_pro::source_failure(layer);
-                let detail = if arcgis_annotation && source_failure == "dataConnection" { error.as_str() } else { source_failure };
+                let detail =
+                    super::arcgis_pro::missing_source(layer).unwrap_or(if arcgis_annotation { error.as_str() } else { "dataConnection" });
                 report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisLayer, detail);
             }
             result = if arcgis_annotation { Ok(None) } else { super::arcgis_pro::placeholder(s, layer).map(|name| Some((name, None))) };

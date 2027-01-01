@@ -91,6 +91,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("FileGDB", "multipatches without a footprint, and geometry that can't be read", Loses(DroppedGeometry), Gdal(&["FileGDB: a multipatch without a footprint"])),
     ("FileGDB", "area and length fields", Loses(DroppedShapeMeasure), Gdal(&["FileGDB: area and length fields"])),
     ("FileGDB", "more than 512 tables", Loses(DroppedOverLimit), Unchecked(LARGE)),
+    ("FileGDB", "malformed attribute records", Loses(DroppedFeature), Cases(&["FileGDB: a malformed record"])),
     ("FileGDB", "text that can't be decoded", Loses(ChangedEncoding), Unchecked(INVALID)),
     ("FileGDB", "a coordinate system RustGIS can't read", Loses(AssumedCrs), Gdal(&["FileGDB: a coordinate system RustGIS can't read"])),
     ("FileGDB", "fields of types RustGIS doesn't read", Loses(DroppedColumn), Gdal(&["FileGDB: a field of a type RustGIS doesn't read"])),

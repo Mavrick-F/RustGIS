@@ -280,6 +280,10 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
                     }
                 }
                 "CIMAnnotationLayer" => {
+                    if cfg!(target_arch = "wasm32") {
+                        c.lost(LossCode::DroppedArcgisLayer, "the browser cannot read the referenced annotation file");
+                        continue;
+                    }
                     let table = v.get("featureTable");
                     let Some(source) = connection(table.get("dataConnection"), dir, &mut c).filter(|source| {
                         matches!(source, Source::File { path, layer: Some(table), .. }
@@ -298,13 +302,13 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
                                 c.lost(LossCode::DroppedArcgisSetting, "annotation class scale limit");
                             }
                         }
-                        if sublayer.get("visibility").enabled() {
+                        if sublayer.get("visibility").is_true() {
                             continue;
                         }
-                        if let Some(id) =
-                            sublayer.get("subLayerID").num().filter(|n| n.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(n))
-                        {
-                            hidden_classes.insert(id as u32);
+                        let id = sublayer.get("subLayerID");
+                        let numeric = id.num().filter(|n| n.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(n));
+                        if let Some(id) = numeric.map(|n| n as u32).or_else(|| id.text().trim().parse().ok()) {
+                            hidden_classes.insert(id);
                         } else {
                             unreadable_visibility = true;
                         }

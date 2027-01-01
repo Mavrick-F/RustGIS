@@ -124,16 +124,16 @@ pub(super) fn notify(s: &mut Session, report: &Report) {
 /// Distinguish a missing file geodatabase from an existing directory
 /// without a readable table. Recheck only after a failed open and under
 /// the same path guard. Do not echo connection strings in diagnostics.
-pub(super) fn source_failure(layer: &rustgis_map::qgis::ProjectLayer) -> &'static str {
+pub(super) fn missing_source(layer: &rustgis_map::qgis::ProjectLayer) -> Option<&'static str> {
     if let rustgis_map::qgis::Source::File { path, .. } = &layer.source
         && rustgis_data::source::is_gdb_name(path)
     {
         let path = std::path::Path::new(path);
         if rustgis_data::open_guard::check(path).is_ok() && matches!(path.try_exists(), Ok(false)) {
-            return rustgis_data::error::ErrorCode::FileNotFound.spec().id;
+            return Some(rustgis_data::error::ErrorCode::FileNotFound.spec().id);
         }
     }
-    "dataConnection"
+    None
 }
 
 /// Apply display metadata to imported columns and report settings the destination cannot hold.

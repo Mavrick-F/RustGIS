@@ -1137,6 +1137,7 @@ fn read_table_sharing(
     // Multipatches drawn as a footprint or the outline of their points.
     let mut drawn_flat = 0usize;
     let mut bad_geometries = 0usize;
+    let mut unreadable_rows = 0u64;
     let mut unread_dates = Vec::new();
     let mut rounded_dates = Vec::new();
     // Characters of the text values kept that couldn't be read.
@@ -1146,6 +1147,7 @@ fn read_table_sharing(
         crate::progress::step(1)?;
         let Some(mut values) = table.row(t, offset) else {
             report.skipped += 1;
+            unreadable_rows += 1;
             continue;
         };
         let mut attrs: Vec<Value> = Vec::with_capacity(ds.fields.len());
@@ -1292,6 +1294,12 @@ fn read_table_sharing(
             format!("{name}: {unmerged} multipatches whose faces couldn't be merged are drawn as the outline of their points")
         };
         report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::ApproximatedMultipatch, text));
+    }
+    if unreadable_rows > 0 {
+        use crate::loss::{Counted, Finder, LossCode, Note, Tally};
+        let tally =
+            Tally::new(Finder::Rustgis, Counted::Warning("unreadable File Geodatabase records left out".into()), Some(unreadable_rows));
+        report.messages.push(Note::tallied(Some(LossCode::DroppedFeature), tally).prefixed(name));
     }
     if bad_geometries > 0 {
         let what = if bad_geometries == 1 {

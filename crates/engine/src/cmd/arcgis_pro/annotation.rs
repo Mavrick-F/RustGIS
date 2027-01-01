@@ -6,7 +6,7 @@ use rustgis_map::qgis::{ProjectLayer, Report};
 use {
     rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value, ValueRef, loss::LossCode},
     rustgis_map::{LabelPlacement, Labeling, Renderer, Rgba, Symbol, qgis::NoteKind},
-    std::{collections::BTreeSet, path::Path},
+    std::{borrow::Cow, collections::BTreeSet, path::Path},
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -20,14 +20,21 @@ pub(in crate::cmd) fn add(s: &mut Session, layer: &ProjectLayer, report: &mut Re
         return Err("Annotation requires a named File Geodatabase feature class".into());
     };
     let path = Path::new(path);
-    rustgis_data::open_guard::check(path).map_err(|e| e.to_string())?;
-    let read = rustgis_data::filegdb::read_dir(path, Some(table)).map_err(|e| e.to_string())?;
+    rustgis_data::open_guard::check(path).map_err(|_| "The annotation source cannot be opened as a local file")?;
+    let read = rustgis_data::filegdb::read_dir(path, Some(table)).map_err(|error| {
+        if matches!(error, rustgis_data::DataError::Cancelled) {
+            error.to_string()
+        } else {
+            "Could not read the File Geodatabase annotation feature class".into()
+        }
+    })?;
     let [(source, read_report)] = read.layers.as_slice() else {
         return Err("Could not read the File Geodatabase annotation feature class".into());
     };
     for note in read.notes.into_iter().chain(read_report.messages.iter().cloned()) {
         if let Some(code) = note.loss {
-            report.lost_notified(&layer.name, NoteKind::Skipped, code, note.text.as_str());
+            let count = note.tally.as_ref().and_then(|t| t.count).and_then(|n| usize::try_from(n).ok()).unwrap_or(1);
+            report.lost_notified_count(&layer.name, NoteKind::Skipped, code, note.text.as_str(), count);
         }
         s.say(note);
     }
@@ -93,6 +100,7 @@ fn points(source: &Dataset, name: &str, hidden: &BTreeSet<u32>, report: &mut Rep
             skipped += 1;
             continue;
         }
+        let label = plain_text(label);
         if label.trim().is_empty() {
             skipped += 1;
             continue;
@@ -106,7 +114,7 @@ fn points(source: &Dataset, name: &str, hidden: &BTreeSet<u32>, report: &mut Rep
         let points = points.and_then(|field| source.value(index, field).as_f64()).filter(|v| v.is_finite() && *v > 0.);
         dataset.push_next(
             Some(Geometry::Point(bounds.center())),
-            vec![Value::Text(label.into()), angle.map_or(Value::Null, Value::Float), points.map_or(Value::Null, Value::Float)],
+            vec![Value::Text(label.into_owned()), angle.map_or(Value::Null, Value::Float), points.map_or(Value::Null, Value::Float)],
         );
     }
     report.lost_count(
@@ -138,10 +146,74 @@ fn points(source: &Dataset, name: &str, hidden: &BTreeSet<u32>, report: &mut Rep
     Ok(dataset)
 }
 
+// ArcGIS Pro text formatting tags are distinct from plain text. Keep unknown
+// markup literal and remove only the formatting that the fallback cannot draw.
+#[cfg(not(target_arch = "wasm32"))]
+fn plain_text(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
+    let mut segments = text.split('<');
+    let mut output = String::from(segments.next().unwrap_or_default());
+    let mut changed = false;
+    let mut literal = false;
+    for segment in segments {
+        if let Some((tag, after)) = segment.split_once('>') {
+            let name = tag.trim_start_matches('/').split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or_default();
+            if name.eq_ignore_ascii_case("notag") {
+                literal = !tag.starts_with('/');
+                output.push_str(after);
+                changed = true;
+                continue;
+            }
+            if !literal
+                && name.len() <= 5
+                && matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "ACP"
+                        | "ALIGN"
+                        | "BOL"
+                        | "_BOL"
+                        | "CLR"
+                        | "CHR"
+                        | "FNT"
+                        | "ITA"
+                        | "_ITA"
+                        | "LIN"
+                        | "SCP"
+                        | "STK"
+                        | "SUB"
+                        | "SUP"
+                        | "UND"
+                        | "_UND"
+                        | "WRD"
+                )
+            {
+                output.push_str(after);
+                changed = true;
+                continue;
+            }
+        }
+        output.push('<');
+        output.push_str(segment);
+    }
+    if !changed {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(output.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use rustgis_geom::Coord;
+
+    #[test]
+    fn arcgis_annotation_strips_formatting_but_keeps_literal_text() {
+        assert_eq!(plain_text("<BOL>Main &amp; <ITA>First</ITA> &lt; 2</BOL>"), "Main & First < 2");
+        assert_eq!(plain_text("a < b &amp; <unknown>"), "a < b &amp; <unknown>");
+        assert_eq!(plain_text("<notag><BOL>Literal</notag>"), "<BOL>Literal");
+    }
 
     #[test]
     fn arcgis_annotation_resolves_named_file_geodatabase_source() {
@@ -160,8 +232,9 @@ mod tests {
                 "symbolSubstitutionType": "None",
                 "drawGeometry": false,
                 "drawGeometryPointSymbol": {"type":"CIMSymbolReference"},
-                "subLayers": [{"type":"CIMAnnotationSubLayer","subLayerID":2,"visibility":false,"expanded":true,"showLegends":true,"serviceLayerID":0},
-                              {"type":"CIMAnnotationSubLayer","subLayerID":3,"visibility":true,"maxScale":800}],
+                "subLayers": [{"type":"CIMAnnotationSubLayer","subLayerID":"2","expanded":true,"showLegends":true,"serviceLayerID":0},
+                              {"type":"CIMAnnotationSubLayer","subLayerID":3,"visibility":true,"maxScale":800},
+                              {"type":"CIMAnnotationSubLayer","subLayerID":4,"visibility":false}],
                 "featureTable": {
                     "dataConnection": {
                         "type": "CIMFeatureDatasetDataConnection",
@@ -181,7 +254,7 @@ mod tests {
         assert_eq!(layer.kind, "arcgis-annotation");
         assert!(!layer.visible);
         assert_eq!(layer.style.min_scale, Some(Some(12_000.)));
-        assert_eq!(layer.style.hidden_annotation_classes, BTreeSet::from([2]));
+        assert_eq!(layer.style.hidden_annotation_classes, BTreeSet::from([2, 4]));
         assert!(parsed.report.notes.iter().any(|n| n.text == "annotation class scale limit" && n.count == 1));
         assert!(matches!(&layer.source, rustgis_map::qgis::Source::File { path, layer: Some(table), .. }
             if Path::new(path) == Path::new("/example").join("source.gdb") && table == "Base_Anno"));

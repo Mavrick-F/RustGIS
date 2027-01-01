@@ -97,6 +97,21 @@ pub(super) struct Case {
     extra_notices: &'static [&'static str],
 }
 
+fn filegdb_with_unreadable_record(clean: &[u8]) -> Vec<u8> {
+    let mut files = rustgis_engine::data::zip::read(clean).unwrap();
+    let (_, table) = files.iter_mut().find(|(name, _)| name == "a00000009.gdbtable").unwrap();
+    let offset = table.len() as u64;
+    // Append a record with its null map but none of its required values.
+    table.extend_from_slice(&[1, 0, 0, 0, 0]);
+    let len = table.len() as u64;
+    table[4..8].copy_from_slice(&2u32.to_le_bytes());
+    table[24..32].copy_from_slice(&len.to_le_bytes());
+    let (_, index) = files.iter_mut().find(|(name, _)| name == "a00000009.gdbtablx").unwrap();
+    index[8..12].copy_from_slice(&2u32.to_le_bytes());
+    index[21..26].copy_from_slice(&offset.to_le_bytes()[..5]);
+    rustgis_engine::data::zip::write(&files).unwrap()
+}
+
 pub(super) fn case(name: &'static str, file: &'static str, clean: impl AsRef<[u8]>, lossy: impl AsRef<[u8]>, expect: Expect) -> Case {
     Case {
         name,
@@ -1150,6 +1165,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             include_bytes!("../../testdata/reading-losses/xy.gdb.zip"),
             include_bytes!("../../testdata/reading-losses/xyz.gdb.zip"),
             Expect::Kept,
+        ),
+        case(
+            "FileGDB: a malformed record",
+            "a.gdb",
+            include_bytes!("../../testdata/reading-losses/xy.gdb.zip"),
+            filegdb_with_unreadable_record(include_bytes!("../../testdata/reading-losses/xy.gdb.zip")),
+            Expect::Classified(LossCode::DroppedFeature, "unreadable File Geodatabase records left out"),
         ),
         case("GeoPackage: a row without geometry", "a.gpkg", gpkg_rows(fixture_dir, false), gpkg_rows(fixture_dir, true), Expect::Kept),
         case(

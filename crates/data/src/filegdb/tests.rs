@@ -816,6 +816,27 @@ fn text_values_that_cant_be_read_are_said() {
     assert_eq!(note.map(|n| n.loss), Some(Some(crate::loss::LossCode::ChangedEncoding)), "{:?}", said(&t));
 }
 
+#[test]
+fn unreadable_records_are_counted_as_discarded() {
+    let fields = [F::Oid, F::Text("name")];
+    let rows = vec![vec![V::Text(Some("Kept"))], vec![V::Text(Some("Unreadable"))]];
+    let (mut t, x) = table(0, &fields, &rows);
+    let report = |data: &[u8]| read_table("places", data, &x, None, None).unwrap().unwrap();
+    let (_, clean) = report(&t);
+    assert!(clean.messages.iter().all(|n| n.loss != Some(crate::loss::LossCode::DroppedFeature)));
+    let offset = t.windows(b"Unreadable".len()).position(|s| s == b"Unreadable").unwrap();
+    t[offset - 1] = 127; // The second row claims more text than its record holds.
+    let (data, report) = report(&t);
+    assert_eq!(data.features.len(), 1);
+    assert_eq!(report.skipped, 1);
+    assert!(
+        report
+            .messages
+            .iter()
+            .any(|n| { n.loss == Some(crate::loss::LossCode::DroppedFeature) && n.tally.as_ref().and_then(|t| t.count) == Some(1) })
+    );
+}
+
 /// The geometry field's name isn't kept as a field, so a character of it that can't be read isn't
 /// said; one of a field kept is.
 #[test]

@@ -344,13 +344,22 @@ impl Report {
     /// entry (or overflow count) in [`Self::notes`] while [`Self::unnotified_count`] excludes it so
     /// session notifications are not duplicated.
     pub fn lost_notified(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>) {
+        self.lost_notified_count(layer, kind, code, text, 1);
+    }
+
+    /// Records an already announced reader loss with its original count.
+    pub fn lost_notified_count(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>, count: usize) {
+        if count == 0 {
+            return;
+        }
         let text = text.into();
         if matches!(code, LossCode::DroppedMarkerPicture | LossCode::DroppedStylePicture) {
-            *self.picture_notes.entry((kind, code, text.clone())).or_default() += 1;
+            let n = self.picture_notes.entry((kind, code, text.clone())).or_default();
+            *n = n.saturating_add(count);
         }
-        let i = self.note_coded(layer, kind, Some(code), text);
+        let i = self.note_counted(layer, kind, Some(code), text, count);
         let entry = self.notified.entry(i).or_default();
-        *entry = entry.saturating_add(1);
+        *entry = entry.saturating_add(count);
     }
 
     /// How many occurrences of `self.notes[index]` have not yet been notified to the session.

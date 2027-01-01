@@ -555,6 +555,7 @@ fn arcgis_unused_settings_and_omitted_layers() {
     l["scaleSymbols"] = json!(true);
     l["selectable"] = json!(false);
     l["featureTable"]["studyAreaSpatialRel"] = json!("Intersects");
+    // Omitted layers come first so the test detects an early return that skips Towns.
     let mut doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Site","timeDisplay":{"type":"CIMMapTimeDisplay","timeValue":{"type":"TimeExtent","empty":false}},"spatialReference":{"wkid":4326,"WKT":"WGS84","XOrigin":-180,"XYTolerance":0.01,"HighPrecision":true},"layers":["anno","base","CIMPATH=map/towns.json"]},"layerDefinitions":[l,{"type":"CIMTiledServiceLayer","name":"Base","uRI":"base"},{"type":"CIMAnnotationLayer","name":"Street names","uRI":"anno"}]});
     let mut s = new_session(Project::default());
     let out = s.run(ID, &json!({"dir":f.0,"text":doc.to_string()})).unwrap();
