@@ -555,11 +555,12 @@ fn arcgis_unused_settings_and_omitted_layers() {
     l["scaleSymbols"] = json!(true);
     l["selectable"] = json!(false);
     l["featureTable"]["studyAreaSpatialRel"] = json!("Intersects");
-    let mut doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Site","timeDisplay":{"type":"CIMMapTimeDisplay","timeValue":{"type":"TimeExtent","empty":false}},"spatialReference":{"wkid":4326,"WKT":"WGS84","XOrigin":-180,"XYTolerance":0.01,"HighPrecision":true},"layers":["CIMPATH=map/towns.json","base","anno"]},"layerDefinitions":[l,{"type":"CIMTiledServiceLayer","name":"Base","uRI":"base"},{"type":"CIMAnnotationLayer","name":"Street names","uRI":"anno"}]});
+    let mut doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Site","timeDisplay":{"type":"CIMMapTimeDisplay","timeValue":{"type":"TimeExtent","empty":false}},"spatialReference":{"wkid":4326,"WKT":"WGS84","XOrigin":-180,"XYTolerance":0.01,"HighPrecision":true},"layers":["anno","base","CIMPATH=map/towns.json"]},"layerDefinitions":[l,{"type":"CIMTiledServiceLayer","name":"Base","uRI":"base"},{"type":"CIMAnnotationLayer","name":"Street names","uRI":"anno"}]});
     let mut s = new_session(Project::default());
     let out = s.run(ID, &json!({"dir":f.0,"text":doc.to_string()})).unwrap();
     let notes = out["notes"].as_array().unwrap();
     assert_eq!(notes.len(), 2, "{out}");
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
     for name in ["Base", "Street names"] {
         assert!(notes.iter().any(|n| n["layer"] == name && n["loss"] == "dropped.arcgis-layer"));
     }

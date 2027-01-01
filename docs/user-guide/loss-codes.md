@@ -554,6 +554,14 @@ Layer pop-ups were left out of the ArcGIS Pro import.
 
 **What to do:** Check the named item in the source document and simplify it before importing again.
 
+### `dropped.arcgis-annotation` { #dropped.arcgis-annotation }
+
+The ArcGIS Pro import left out annotations in hidden classes or without readable placement, text or geometry.
+
+**Where you see it:** opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Check the original class visibility and the annotation feature class for unplaced records, missing text or missing geometry.
+
 ### `dropped.arcgis-expression` { #dropped.arcgis-expression }
 
 Expressions outside the supported field and concatenation syntax were left out of the ArcGIS Pro import.
@@ -1164,6 +1172,14 @@ Joined fields were written as the layer's own fields, without the join that kept
 ## Approximated
 
 Approximated means data was kept as a close stand-in for the original.
+
+### `approximated.arcgis-annotation` { #approximated.arcgis-annotation }
+
+Imported ArcGIS Pro annotation uses footprint centres and fallback text styling.
+
+**Where you see it:** opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Compare the annotation with the source map and adjust the text placement and styling.
 
 ### `approximated.arcgis-symbol` { #approximated.arcgis-symbol }
 

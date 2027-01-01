@@ -328,10 +328,14 @@ base64 (`data`), pass `dir` for the folder that holds the data.
 
 The desktop reads local feature data referenced by the document, including shapefiles,
 GeoJSON and named layers in GeoPackages and file geodatabases. Feature classes in a
-feature dataset are opened by their name in the geodatabase. Only open documents
+feature dataset are opened by their name in the geodatabase. For File Geodatabase
+annotation layers, RustGIS draws placed text at the centres of the saved text
+footprints. It uses fallback styling and reports approximated and omitted records.
+It leaves out text in hidden annotation classes and reports class scale limits it cannot
+apply. Unreadable annotation layers are omitted with a notice. Only open documents
 you trust. The Assistant and MCP cannot approve hidden file reads.
 The browser receives the document through the file picker. It cannot read neighbouring
-files. Unavailable data leaves an empty layer and a notice. On desktop a missing
+files. Unavailable feature data leaves an empty layer and a notice. On desktop a missing
 file geodatabase is identified by `error.file-not-found` in that layer’s note.
 
 The importer reads feature layers, groups, visibility, transparency, simple symbols,

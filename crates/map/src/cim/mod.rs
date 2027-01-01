@@ -29,6 +29,7 @@ fn code(name: &str) -> LossCode {
         "CIMPopupInfo" | "CIMPopupMediaInfo" => LossCode::DroppedArcgisPopup,
         "CIMExpressionInfo" | "CIMLabelClassExpressionEngine" => LossCode::DroppedArcgisExpression,
         "CIMFeatureLayer"
+        | "CIMAnnotationLayer"
         | "CIMGroupLayer"
         | "CIMRasterLayer"
         | "CIMStandaloneTable"
@@ -104,7 +105,9 @@ impl Coverage<'_> {
             // CIM v2/v3 layer and symbol properties. Ignore only explicit
             // settings equivalent to the imported layer's own defaults.
             match item.kind() {
-                "CIMFeatureLayer" | "CIMGroupLayer" if k.eq_ignore_ascii_case("refreshRate") && matches!(v.num(), Some(-1. | 0.)) => {
+                "CIMFeatureLayer" | "CIMGroupLayer" | "CIMAnnotationLayer"
+                    if k.eq_ignore_ascii_case("refreshRate") && matches!(v.num(), Some(-1. | 0.)) =>
+                {
                     continue;
                 }
                 "CIMSymbolReference" if k.eq_ignore_ascii_case("minScale") || k.eq_ignore_ascii_case("maxScale") => {
@@ -275,6 +278,67 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
                     for child in v.list("layers").into_iter().rev() {
                         todo.push((address(child.text()), Some(group), visible, depth + 1));
                     }
+                }
+                "CIMAnnotationLayer" => {
+                    let table = v.get("featureTable");
+                    let Some(source) = connection(table.get("dataConnection"), dir, &mut c).filter(|source| {
+                        matches!(source, Source::File { path, layer: Some(table), .. }
+                            if rustgis_data::source::is_gdb_name(path) && !table.trim().is_empty())
+                    }) else {
+                        c.lost(LossCode::DroppedArcgisLayer, "annotation needs a named File Geodatabase feature class");
+                        continue;
+                    };
+                    let mut hidden_classes = std::collections::BTreeSet::new();
+                    let mut unreadable_visibility = false;
+                    for sublayer in v.list("subLayers") {
+                        check()?;
+                        c.rest(sublayer, &["subLayerID", "visibility", "name", "minScale", "maxScale"]);
+                        for limit in ["minScale", "maxScale"] {
+                            if sublayer.get(limit).num().is_some_and(|n| n > 0.) {
+                                c.lost(LossCode::DroppedArcgisSetting, "annotation class scale limit");
+                            }
+                        }
+                        if sublayer.get("visibility").enabled() {
+                            continue;
+                        }
+                        if let Some(id) =
+                            sublayer.get("subLayerID").num().filter(|n| n.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(n))
+                        {
+                            hidden_classes.insert(id as u32);
+                        } else {
+                            unreadable_visibility = true;
+                        }
+                    }
+                    if unreadable_visibility {
+                        c.lost(LossCode::DroppedArcgisLayer, "hidden annotation class has no readable ID");
+                        continue;
+                    }
+                    c.rest(v, &["uRI", "name", "visibility", "featureTable", "transparency", "minScale", "maxScale", "subLayers"]);
+                    c.rest(table, &["dataConnection"]);
+                    project.layers.push(ProjectLayer {
+                        id,
+                        name: c.name.clone(),
+                        provider: "ogr".into(),
+                        source,
+                        crs: None,
+                        crs_authid: None,
+                        crs_error: None,
+                        crs_notes: vec![],
+                        kind: "arcgis-annotation".into(),
+                        vector: false,
+                        visible,
+                        group: parent,
+                        checked,
+                        definition_query: None,
+                        style: Style {
+                            hidden_annotation_classes: hidden_classes,
+                            transparency,
+                            min_scale: Some(v.get("minScale").num().filter(|n| n.is_finite() && *n > 0.)),
+                            max_scale: Some(v.get("maxScale").num().filter(|n| n.is_finite() && *n > 0.)),
+                            ..Default::default()
+                        },
+                        annotations: vec![],
+                    });
                 }
                 "CIMFeatureLayer" => {
                     c.rest(

@@ -25,7 +25,7 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
     let off = || !value.enabled();
     let kind = owner.kind();
     match kind {
-        "CIMMap" | "CIMFeatureLayer" | "CIMGroupLayer" | "CIMRasterLayer" => {
+        "CIMMap" | "CIMFeatureLayer" | "CIMGroupLayer" | "CIMRasterLayer" | "CIMAnnotationLayer" => {
             match key {
                 // Catalogue, authoring, cache, interaction and 3D state.
                 "sourcemodifiedtime"
@@ -82,6 +82,12 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
                 "selectionsymbol" => !owner.get("useSelectionSymbol").enabled(),
                 "displayfilters" => !owner.get("enableDisplayFilters").enabled(),
                 "previousobservationscount" => !owner.get("showPreviousObservations").enabled(),
+                "drawgeometry" | "drawunplacedannotation" if kind == "CIMAnnotationLayer" => off(),
+                "symbolsubstitutiontype" if kind == "CIMAnnotationLayer" => value.text() == "None",
+                "barrierweight" if kind == "CIMAnnotationLayer" => value.text() == "High",
+                "drawgeometrylinesymbol" | "drawgeometrypointsymbol" if kind == "CIMAnnotationLayer" => {
+                    !owner.get("drawGeometry").is_true()
+                }
                 "labelvisibility"
                 | "useselectionsymbol"
                 | "enabledisplayfilters"
@@ -101,6 +107,7 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
                 _ => false,
             }
         }
+        "CIMAnnotationSubLayer" => matches!(key, "expanded" | "showlegends" | "servicelayerid"),
         "CIMFeatureTable" | "FeatureTable" => match key {
             "studyareaspatialrel" => !owner.get("studyArea").present(),
             "subtypevalue" => !owner.get("useSubtypeValue").enabled(),

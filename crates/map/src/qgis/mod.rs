@@ -254,22 +254,26 @@ impl Report {
     }
 
     fn note_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String) -> usize {
+        self.note_counted(layer, kind, loss, text, 1)
+    }
+
+    fn note_counted(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String, count: usize) -> usize {
         let key: NoteKey = (layer.to_string(), kind, loss, text);
         if let Some(&i) = self.index.get(&key)
             && let Some(n) = self.notes.get_mut(i)
         {
-            n.count = n.count.saturating_add(1);
+            n.count = n.count.saturating_add(count);
             i
         } else if self.notes.len() < MAX_NOTES {
             let i = self.notes.len();
             self.index.insert(key.clone(), i);
             let (layer, kind, loss, text) = key;
-            self.notes.push(Note { layer, kind, text, count: 1, loss });
+            self.notes.push(Note { layer, kind, text, count, loss });
             i
         } else {
             let (layer, kind, loss, text) = key;
-            self.remember_past(past_key(&layer, kind, loss, &text), 1);
-            self.count_past_cap(kind, loss, 1).unwrap_or(0)
+            self.remember_past(past_key(&layer, kind, loss, &text), count);
+            self.count_past_cap(kind, loss, count).unwrap_or(0)
         }
     }
 
@@ -320,11 +324,20 @@ impl Report {
     /// how it is drawn where a code says it (`approximated.levels`). A coded note never merges
     /// with a plain one.
     pub fn lost(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>) {
+        self.lost_count(layer, kind, code, text, 1);
+    }
+
+    /// Records several occurrences of the same loss in one layer.
+    pub fn lost_count(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>, count: usize) {
+        if count == 0 {
+            return;
+        }
         let text = text.into();
         if matches!(code, LossCode::DroppedMarkerPicture | LossCode::DroppedStylePicture) {
-            *self.picture_notes.entry((kind, code, text.clone())).or_default() += 1;
+            let n = self.picture_notes.entry((kind, code, text.clone())).or_default();
+            *n = n.saturating_add(count);
         }
-        self.note_coded(layer, kind, Some(code), text);
+        self.note_counted(layer, kind, Some(code), text, count);
     }
 
     /// Like [`Self::lost`], for a loss a layer reader already notified to the session: keeps the
@@ -452,6 +465,8 @@ pub struct Style {
     /// Geometry named by an imported symbol, for a layer whose data cannot be opened.
     pub geometry_hint: Option<rustgis_data::GeometryType>,
     pub field_display: std::collections::BTreeMap<String, FieldDisplay>,
+    /// File Geodatabase annotation classes hidden in the source map.
+    pub hidden_annotation_classes: std::collections::BTreeSet<u32>,
     pub renderer: Option<Renderer>,
     /// A line layer's stacked strokes (a single-symbol line with more than one line, or an
     /// offset one).

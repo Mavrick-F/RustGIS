@@ -424,6 +424,20 @@ loss_codes! {
         "Check the named item in the source document and simplify it before importing again.",
         "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
     ),
+    DroppedArcgisAnnotation => (
+        "dropped.arcgis-annotation",
+        Dropped,
+        "The ArcGIS Pro import left out annotations in hidden classes or without readable placement, text or geometry.",
+        "Check the original class visibility and the annotation feature class for unplaced records, missing text or missing geometry.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
+    ApproximatedArcgisAnnotation => (
+        "approximated.arcgis-annotation",
+        Approximated,
+        "Imported ArcGIS Pro annotation uses footprint centres and fallback text styling.",
+        "Compare the annotation with the source map and adjust the text placement and styling.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
     DroppedArcgisExpression => (
         "dropped.arcgis-expression",
         Dropped,
