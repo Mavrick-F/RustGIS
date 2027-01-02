@@ -1228,6 +1228,69 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             parquet_height(true),
             Expect::Classified(LossCode::DroppedZm, "infinite Z or M values"),
         ),
+        case(
+            "GeoParquet: edges that follow the Earth's curve",
+            "a.parquet",
+            parquet_edges(false),
+            parquet_edges(true),
+            Expect::Classified(LossCode::ApproximatedCurve, "edges follow the Earth's curve (spherical)"),
+        ),
+        case(
+            "GeoParquet: a coordinate epoch",
+            "a.parquet",
+            parquet_epoch(false),
+            parquet_epoch(true),
+            Expect::Classified(LossCode::DroppedEpoch, "coordinate epoch (2020.5) isn't kept"),
+        ),
+        case(
+            "GeoParquet: an unknown coordinate system",
+            "a.parquet",
+            parquet_unknown_crs(false),
+            parquet_unknown_crs(true),
+            Expect::Classified(LossCode::AssumedCrs, "coordinate system is unknown"),
+        ),
+        case(
+            "GeoParquet: a decimal past 2^53",
+            "a.parquet",
+            parquet_decimal(false),
+            parquet_decimal(true),
+            Expect::Classified(LossCode::ChangedRounded, "decimal column may be read rounded ('amount')"),
+        ),
+        case(
+            "GeoParquet: a column of a type it doesn't read",
+            "a.parquet",
+            parquet_binary_column(false),
+            parquet_binary_column(true),
+            Expect::Classified(LossCode::DroppedColumn, "raw (binary)"),
+        ),
+        case(
+            "GeoParquet: a part that can't be read",
+            "a.parquet",
+            parquet_unreadable_part(false),
+            parquet_unreadable_part(true),
+            Expect::Classified(LossCode::DroppedGeometry, "lost parts of its geometry"),
+        ),
+        case(
+            "GeoParquet: a date that can't be read",
+            "a.parquet",
+            parquet_date(false),
+            parquet_date(true),
+            Expect::Classified(LossCode::DroppedValue, "isn't a date"),
+        ),
+        case(
+            "GeoParquet: a date-time past the microsecond",
+            "a.parquet",
+            parquet_nanos(false),
+            parquet_nanos(true),
+            Expect::Classified(LossCode::ChangedRounded, "rounded to the microsecond"),
+        ),
+        case(
+            "GeoParquet: GeoArrow native encoding",
+            "a.parquet",
+            parquet_geoarrow(false),
+            parquet_geoarrow(true),
+            Said("GeoArrow encoding 'point'"),
+        ),
     ]);
     // Independently encoded shapes: scalar Z, scalar M, and arrays with/without optional M.
     for (name, clean, lossy, clean_index, lossy_index) in [
@@ -1498,6 +1561,250 @@ fn parquet_height(infinite: bool) -> Vec<u8> {
 /// [`rows`] as a GeoParquet file written by RustGIS.
 fn parquet_rows(unplaced: bool) -> Vec<u8> {
     rustgis_engine::data::source::parquet::write(&rows(unplaced)).unwrap()
+}
+
+/// Little-endian WKB point `(x, y)`.
+fn wkb_point(x: f64, y: f64) -> Vec<u8> {
+    let mut b = vec![1_u8, 1, 0, 0, 0];
+    b.extend(x.to_le_bytes());
+    b.extend(y.to_le_bytes());
+    b
+}
+
+/// Little-endian WKB line string of `pts`.
+fn wkb_line(pts: &[(f64, f64)]) -> Vec<u8> {
+    let mut b = vec![1_u8, 2, 0, 0, 0];
+    b.extend(u32::try_from(pts.len()).unwrap().to_le_bytes());
+    for &(x, y) in pts {
+        b.extend(x.to_le_bytes());
+        b.extend(y.to_le_bytes());
+    }
+    b
+}
+
+/// Little-endian WKB multi-line string of `parts`.
+fn wkb_multiline(parts: &[&[(f64, f64)]]) -> Vec<u8> {
+    let mut b = vec![1_u8, 5, 0, 0, 0];
+    b.extend(u32::try_from(parts.len()).unwrap().to_le_bytes());
+    for part in parts {
+        b.extend(wkb_line(part));
+    }
+    b
+}
+
+/// Writes an independent single-row-group Parquet file using the `parquet` crate directly, with
+/// `geo` file metadata.
+fn parquet_file(
+    fields: Vec<std::sync::Arc<parquet::schema::types::Type>>,
+    geo: &str,
+    write: impl FnOnce(&mut parquet::file::writer::SerializedRowGroupWriter<'_, &mut Vec<u8>>),
+) -> Vec<u8> {
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::types::Type;
+    use std::sync::Arc;
+    let schema = Arc::new(Type::group_type_builder("schema").with_fields(fields).build().unwrap());
+    let props = WriterProperties::builder().set_key_value_metadata(Some(vec![KeyValue::new("geo".to_string(), geo.to_string())])).build();
+    let mut out = Vec::new();
+    let mut w = SerializedFileWriter::new(&mut out, schema, Arc::new(props)).unwrap();
+    let mut rg = w.next_row_group().unwrap();
+    write(&mut rg);
+    rg.close().unwrap();
+    w.close().unwrap();
+    out
+}
+
+/// A primitive Parquet schema field.
+fn pq_prim(
+    name: &str,
+    physical: parquet::basic::Type,
+    repetition: parquet::basic::Repetition,
+    logical: Option<parquet::basic::LogicalType>,
+) -> std::sync::Arc<parquet::schema::types::Type> {
+    std::sync::Arc::new(
+        parquet::schema::types::Type::primitive_type_builder(name, physical)
+            .with_repetition(repetition)
+            .with_logical_type(logical)
+            .build()
+            .unwrap(),
+    )
+}
+
+/// A one-row WKB GeoParquet file with only `geometry` and the given `geo` metadata.
+fn parquet_geom(wkb: Vec<u8>, geo: &str) -> Vec<u8> {
+    use parquet::basic::{Repetition, Type as Physical};
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    parquet_file(vec![pq_prim("geometry", Physical::BYTE_ARRAY, Repetition::REQUIRED, None)], geo, |rg| {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(wkb)], None, None).unwrap();
+        col.close().unwrap();
+    })
+}
+
+const WKB_POINT_GEO: &str =
+    r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
+
+/// A line in GeoParquet, with planar edges or spherical edges.
+fn parquet_edges(spherical: bool) -> Vec<u8> {
+    let edges = if spherical { "spherical" } else { "planar" };
+    let geo = format!(
+        r#"{{"version":"1.1.0","primary_column":"geometry","columns":{{"geometry":{{"encoding":"WKB","geometry_types":["LineString"],"edges":"{edges}"}}}}}}"#
+    );
+    parquet_geom(wkb_line(&[(1.0, 2.0), (3.0, 4.0)]), &geo)
+}
+
+/// A point in GeoParquet, with or without a coordinate epoch.
+fn parquet_epoch(with_epoch: bool) -> Vec<u8> {
+    let geo = if with_epoch {
+        r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"],"epoch":2020.5}}}"#
+    } else {
+        WKB_POINT_GEO
+    };
+    parquet_geom(wkb_point(1.0, 2.0), geo)
+}
+
+/// A point in GeoParquet with the default OGC:CRS84 or with `crs: null` (declared unknown).
+fn parquet_unknown_crs(unknown: bool) -> Vec<u8> {
+    let geo = if unknown {
+        r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"],"crs":null}}}"#
+    } else {
+        WKB_POINT_GEO
+    };
+    parquet_geom(wkb_point(1.0, 2.0), geo)
+}
+
+/// A point in GeoParquet with a `DECIMAL(18, 2)` column holding an exact value or one past `2^53`.
+fn parquet_decimal(wide: bool) -> Vec<u8> {
+    use parquet::basic::{LogicalType, Repetition, Type as Physical};
+    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use parquet::schema::types::Type;
+    use std::sync::Arc;
+    let amount = Arc::new(
+        Type::primitive_type_builder("amount", Physical::INT64)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(Some(LogicalType::decimal(2, 18)))
+            .with_precision(18)
+            .with_scale(2)
+            .build()
+            .unwrap(),
+    );
+    let value = if wide { (1_i64 << 53) + 1 } else { 12_345 };
+    parquet_file(vec![pq_prim("geometry", Physical::BYTE_ARRAY, Repetition::REQUIRED, None), amount], WKB_POINT_GEO, |rg| {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(wkb_point(1.0, 2.0))], None, None).unwrap();
+        col.close().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int64Type>().write_batch(&[value], Some(&[1]), None).unwrap();
+        col.close().unwrap();
+    })
+}
+
+/// A point in GeoParquet with an integer column, and optionally an untyped binary column.
+fn parquet_binary_column(with_binary: bool) -> Vec<u8> {
+    use parquet::basic::{Repetition, Type as Physical};
+    use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
+    let mut fields = vec![
+        pq_prim("geometry", Physical::BYTE_ARRAY, Repetition::REQUIRED, None),
+        pq_prim("id", Physical::INT32, Repetition::OPTIONAL, None),
+    ];
+    if with_binary {
+        fields.push(pq_prim("raw", Physical::BYTE_ARRAY, Repetition::OPTIONAL, None));
+    }
+    parquet_file(fields, WKB_POINT_GEO, |rg| {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(wkb_point(1.0, 2.0))], None, None).unwrap();
+        col.close().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int32Type>().write_batch(&[1], Some(&[1]), None).unwrap();
+        col.close().unwrap();
+        if with_binary {
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(&b"abc"[..])], Some(&[1]), None).unwrap();
+            col.close().unwrap();
+        }
+    })
+}
+
+/// A multi-line in GeoParquet whose second line has two vertices or only one (unreadable).
+fn parquet_unreadable_part(short: bool) -> Vec<u8> {
+    let geo =
+        r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["MultiLineString"]}}}"#;
+    let second: &[(f64, f64)] = if short { &[(2.0, 2.0)] } else { &[(2.0, 2.0), (3.0, 3.0)] };
+    parquet_geom(wkb_multiline(&[&[(0.0, 0.0), (1.0, 1.0)], second]), geo)
+}
+
+/// A point in GeoParquet with a `DATE` column holding a valid day or an out-of-range integer.
+fn parquet_date(invalid: bool) -> Vec<u8> {
+    use parquet::basic::{LogicalType, Repetition, Type as Physical};
+    use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
+    let day = if invalid { i32::MAX } else { 19_723 };
+    parquet_file(
+        vec![
+            pq_prim("geometry", Physical::BYTE_ARRAY, Repetition::REQUIRED, None),
+            pq_prim("day", Physical::INT32, Repetition::OPTIONAL, Some(LogicalType::Date)),
+        ],
+        WKB_POINT_GEO,
+        |rg| {
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(wkb_point(1.0, 2.0))], None, None).unwrap();
+            col.close().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<Int32Type>().write_batch(&[day], Some(&[1]), None).unwrap();
+            col.close().unwrap();
+        },
+    )
+}
+
+/// A point in GeoParquet with a nanosecond UTC timestamp on a microsecond boundary or past it.
+fn parquet_nanos(sub_micro: bool) -> Vec<u8> {
+    use parquet::basic::{LogicalType, Repetition, TimeUnit, Type as Physical};
+    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    let ts = if sub_micro { 1_700_000_000_000_000_123_i64 } else { 1_700_000_000_000_000_000_i64 };
+    parquet_file(
+        vec![
+            pq_prim("geometry", Physical::BYTE_ARRAY, Repetition::REQUIRED, None),
+            pq_prim("at", Physical::INT64, Repetition::OPTIONAL, Some(LogicalType::timestamp(true, TimeUnit::NANOS))),
+        ],
+        WKB_POINT_GEO,
+        |rg| {
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(wkb_point(1.0, 2.0))], None, None).unwrap();
+            col.close().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<Int64Type>().write_batch(&[ts], Some(&[1]), None).unwrap();
+            col.close().unwrap();
+        },
+    )
+}
+
+/// A point in GeoParquet encoded as WKB or in GeoArrow's native `point` struct encoding.
+fn parquet_geoarrow(native: bool) -> Vec<u8> {
+    use parquet::basic::{Repetition, Type as Physical};
+    use parquet::data_type::DoubleType;
+    use parquet::schema::types::Type;
+    use std::sync::Arc;
+    if !native {
+        return parquet_geom(wkb_point(1.0, 2.0), WKB_POINT_GEO);
+    }
+    let geom = Arc::new(
+        Type::group_type_builder("geometry")
+            .with_repetition(Repetition::REQUIRED)
+            .with_fields(vec![
+                pq_prim("x", Physical::DOUBLE, Repetition::REQUIRED, None),
+                pq_prim("y", Physical::DOUBLE, Repetition::REQUIRED, None),
+            ])
+            .build()
+            .unwrap(),
+    );
+    let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"point","geometry_types":["Point"]}}}"#;
+    parquet_file(vec![geom], geo, |rg| {
+        for v in [1.0_f64, 2.0_f64] {
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<DoubleType>().write_batch(&[v], None, None).unwrap();
+            col.close().unwrap();
+        }
+    })
 }
 
 /// Both Shapefile inputs must retain the one attribute row and every XY vertex, through
@@ -2047,4 +2354,75 @@ fn zip_layer_pick_keeps_unreadable_z_notice() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].loss(), Some(LossCode::DroppedUnreadableZ));
     assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
+}
+
+/// The importing GeoParquet reading-loss cases retain their valid geometry and attributes.
+#[test]
+fn geoparquet_reading_losses_retain_valid_data() {
+    use rustgis_engine::data::{Coord, Date, DateTime, Field, FieldType, Geometry, Value};
+    let root = std::env::temp_dir().join(format!("rustgis-geoparquet-loss-retain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let load = |name: &str, bytes: &[u8]| {
+        let path = root.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = crate::common::new_session(Project::default());
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+        assert_eq!(s.map().layers.len(), 1, "{name}: expected one layer");
+        s.map().layers[0].dataset.clone()
+    };
+    let pt = Some(Geometry::Point(Coord::new(1.0, 2.0)));
+    let line = Some(Geometry::Line(vec![vec![Coord::new(1.0, 2.0), Coord::new(3.0, 4.0)]]));
+
+    for (name, bytes, geom) in [
+        ("edges.parquet", parquet_edges(true), line),
+        ("epoch.parquet", parquet_epoch(true), pt.clone()),
+        ("crs.parquet", parquet_unknown_crs(true), pt.clone()),
+    ] {
+        let ds = load(name, &bytes);
+        assert_eq!(ds.features.len(), 1, "{name}");
+        assert_eq!(ds.features[0].geometry, geom, "{name}");
+    }
+
+    let ds = load("decimal-clean.parquet", &parquet_decimal(false));
+    assert_eq!(ds.fields, [Field::new("amount", FieldType::Double)]);
+    assert_eq!(ds.features[0].geometry, pt);
+    assert_eq!(ds.features[0].attrs, [Value::Float(123.45)]);
+    let ds = load("decimal-wide.parquet", &parquet_decimal(true));
+    assert_eq!(ds.fields, [Field::new("amount", FieldType::Double)]);
+    assert_eq!(ds.features[0].geometry, pt);
+    // 2^53 + 1 at scale 2 is exactly 90_071_992_547_409.93; the nearest f64 is 90071992547409.9375, which formats as .94.
+    assert_eq!(ds.features[0].attrs, [Value::Float(90_071_992_547_409.94)]);
+
+    let ds = load("binary.parquet", &parquet_binary_column(true));
+    assert_eq!(ds.fields, [Field::new("id", FieldType::Integer)]);
+    assert_eq!(ds.features[0].geometry, pt);
+    assert_eq!(ds.features[0].attrs, [Value::Int(1)]);
+
+    let ds = load("part-clean.parquet", &parquet_unreadable_part(false));
+    assert_eq!(
+        ds.features[0].geometry,
+        Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)], vec![Coord::new(2.0, 2.0), Coord::new(3.0, 3.0)],]))
+    );
+    let ds = load("part-lossy.parquet", &parquet_unreadable_part(true));
+    assert_eq!(ds.features[0].geometry, Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])));
+
+    let ds = load("date-clean.parquet", &parquet_date(false));
+    assert_eq!(ds.fields, [Field::new("day", FieldType::Date)]);
+    assert_eq!(ds.features[0].geometry, pt);
+    assert_eq!(ds.features[0].attrs, [Value::Date(Date::from_days(19_723).unwrap())]);
+    let ds = load("date-invalid.parquet", &parquet_date(true));
+    assert_eq!(ds.fields, [Field::new("day", FieldType::Date)]);
+    assert_eq!(ds.features[0].geometry, pt);
+    assert_eq!(ds.features[0].attrs, [Value::Null]);
+
+    let micros = DateTime::with_offset(1_700_000_000_000_000, 0).unwrap();
+    for (name, sub_micro) in [("nanos-clean.parquet", false), ("nanos-lossy.parquet", true)] {
+        let ds = load(name, &parquet_nanos(sub_micro));
+        assert_eq!(ds.fields, [Field::new("at", FieldType::DateTime)]);
+        assert_eq!(ds.features[0].geometry, pt);
+        assert_eq!(ds.features[0].attrs, [Value::DateTime(micros)]);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }

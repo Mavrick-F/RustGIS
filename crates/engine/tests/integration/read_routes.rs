@@ -48,7 +48,12 @@ const REFUSED: &[(&str, Route)] = &[
 /// Losses that linking a file can't say, as only its rows show them and linking reads none: Load
 /// All says them. By case, with the code; one that linking starts to say fails until its entry is
 /// removed.
-const ROWS_ONLY: &[(&str, LossCode)] = &[("GeoParquet: an infinite height", LossCode::DroppedZm)];
+const ROWS_ONLY: &[(&str, LossCode)] = &[
+    ("GeoParquet: an infinite height", LossCode::DroppedZm),
+    ("GeoParquet: a part that can't be read", LossCode::DroppedGeometry),
+    ("GeoParquet: a date that can't be read", LossCode::DroppedValue),
+    ("GeoParquet: a date-time past the microsecond", LossCode::ChangedRounded),
+];
 
 /// What one read gave: each layer and table as text, the loss codes said, and whether
 /// anything was said.

@@ -43,10 +43,11 @@ enum Check {
 use Check::{Cases, Gdal, Unchecked};
 
 /// Rows still without a case.
-const UNCHECKED: usize = 19;
+const UNCHECKED: usize = 11;
 
 /// Why rows have no case yet.
-const PARQUET: &str = "needs a binary fixture: RustGIS doesn't write it, and the GDAL CI installs has no Parquet driver";
+const BROTLI: &str =
+    "needs a binary fixture: the parquet dev-dependency is built without the brotli codec, and the GDAL CI installs has no Parquet driver";
 const INVALID: &str = "needs a binary fixture: GDAL writes only values it can read";
 const LARGE: &str = "needs a fixture past the limit";
 const ZIP_LAYERS: &str = "a case would pass the 32 layers a ZIP reads, so `read_routes.rs` would fail it";
@@ -102,17 +103,18 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("FileGDB", "features with no place in longitude/latitude", Loses(DroppedGeometry), Gdal(&["FileGDB: a feature with no place in longitude/latitude"])),
     ("GeoParquet", "heights or measures", Keeps, Cases(&["GeoParquet: a height"])),
     ("GeoParquet", "infinite heights or measures", Loses(DroppedZm), Cases(&["GeoParquet: an infinite height"])),
-    ("GeoParquet", "edges that follow the Earth's curve", Loses(ApproximatedCurve), Unchecked(PARQUET)),
+    ("GeoParquet", "edges that follow the Earth's curve", Loses(ApproximatedCurve), Cases(&["GeoParquet: edges that follow the Earth's curve"])),
     ("GeoParquet", "a vertical coordinate system RustGIS can't read", Loses(DroppedVerticalCrs), Cases(&["GeoParquet: a vertical system it can't read"])),
-    ("GeoParquet", "a coordinate epoch", Loses(DroppedEpoch), Unchecked(PARQUET)),
-    ("GeoParquet", "a coordinate system RustGIS can't read, or none known", Loses(AssumedCrs), Unchecked(PARQUET)),
-    ("GeoParquet", "decimals past 2^53", Loses(ChangedRounded), Unchecked(PARQUET)),
-    ("GeoParquet", "columns of types RustGIS doesn't read", Loses(DroppedColumn), Unchecked(PARQUET)),
-    ("GeoParquet", "geometry collections of several kinds", Loses(DroppedGeometry), Unchecked(PARQUET)),
+    ("GeoParquet", "a coordinate epoch", Loses(DroppedEpoch), Cases(&["GeoParquet: a coordinate epoch"])),
+    ("GeoParquet", "a coordinate system RustGIS can't read, or none known", Loses(AssumedCrs), Cases(&["GeoParquet: an unknown coordinate system"])),
+    ("GeoParquet", "decimals past 2^53", Loses(ChangedRounded), Cases(&["GeoParquet: a decimal past 2^53"])),
+    ("GeoParquet", "columns of types RustGIS doesn't read", Loses(DroppedColumn), Cases(&["GeoParquet: a column of a type it doesn't read"])),
+    ("GeoParquet", "parts of geometries that can't be read, such as a line of one point", Loses(DroppedGeometry), Cases(&["GeoParquet: a part that can't be read"])),
     ("GeoParquet", "features without a location, in a read of an area", Loses(DroppedFeature), Unchecked(AREA)),
-    ("GeoParquet", "dates that can't be read", Loses(DroppedValue), Unchecked(PARQUET)),
-    ("GeoParquet", "date-times past the microsecond", Loses(ChangedRounded), Unchecked(PARQUET)),
-    ("GeoParquet", "geometry in GeoArrow's native encodings, or Brotli compression", Refuses, Unchecked(PARQUET)),
+    ("GeoParquet", "dates that can't be read", Loses(DroppedValue), Cases(&["GeoParquet: a date that can't be read"])),
+    ("GeoParquet", "date-times past the microsecond", Loses(ChangedRounded), Cases(&["GeoParquet: a date-time past the microsecond"])),
+    ("GeoParquet", "geometry in GeoArrow's native encodings", Refuses, Cases(&["GeoParquet: GeoArrow native encoding"])),
+    ("GeoParquet", "Brotli compression", Refuses, Unchecked(BROTLI)),
     ("GeoParquet", "rows without geometry", Keeps, Cases(&["GeoParquet: a row without geometry"])),
     ("GeoPackage", "heights or measures", Keeps, Cases(&["GeoPackage: a height"])),
     ("GeoPackage", "infinite heights or measures", Loses(DroppedZm), Gdal(&["GeoPackage: an infinite height"])),
