@@ -381,6 +381,20 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         ),
         // CSV.
         case(
+            "CSV: WKT curves",
+            "a.csv",
+            "wkt,id\n\"LINESTRING(1 0,2 1,3 0)\",1\n",
+            "wkt,id\n\"CIRCULARSTRING(1 0,2 1,3 0)\",1\n",
+            Expect::Classified(LossCode::ApproximatedCurve, "had curves"),
+        ),
+        case(
+            "CSV: no readable WKT",
+            "a.csv",
+            "wkt,id\nPOINT(1 2),1\n",
+            "wkt,id\nPOINT(1,1\n",
+            Expect::Classified(LossCode::DroppedGeometry, "isn't readable WKT"),
+        ),
+        case(
             "CSV: unreadable WKT",
             "a.csv",
             "wkt,id\n\"POINT(1 2)\",1\n\"POINT(3 4)\",2\n",
@@ -917,6 +931,25 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             shapefile_zip("臺北101".as_bytes()),
             shapefile_zip(b"\xbb\x4f\xa5\x5f101"),
             Imported("text value isn't valid UTF-8"),
+        ),
+        case(
+            "Shapefile: a short declared row length",
+            "a.zip",
+            shapefile_zip(b"abc"),
+            {
+                let mut entries = rustgis_engine::data::zip::read(&shapefile_zip(b"abc")).unwrap();
+                let dbf = &mut entries.iter_mut().find(|(name, _)| name.ends_with(".dbf")).unwrap().1;
+                dbf[10..12].copy_from_slice(&3u16.to_le_bytes());
+                rustgis_engine::data::zip::write(&entries).unwrap()
+            },
+            Expect::Classified(LossCode::ChangedRepaired, "deletion flag"),
+        ),
+        case(
+            "Shapefile: a rounded ID",
+            "a.zip",
+            shapefile_zip_of(b"9223372036854775808", b'N'),
+            shapefile_zip_of(b"9223372036854775809", b'N'),
+            Expect::Classified(LossCode::ChangedRounded, "1 number was rounded"),
         ),
         case(
             "Shapefile: a zip member that can't be read",

@@ -1008,6 +1008,16 @@ doesn't need this one, as those readers keep the text and say that they don't dr
 "#,
     ),
     capability(
+        "layout-legend-class-fields",
+        r#"
+A saved `layout.addElement` or `layout.update` whose `classDetails` read a layer's details from fields
+(`{"<layer>": {"title": "<field>"}}`, #5196), as readers of the class by class form refuse it. It requires
+this one instead of `layout-legend-class-titles` and `layout-legend-class-texts`, unless another layer's
+details are given by class. The legend it makes holds the values it read in that form, and doesn't require
+this one.
+"#,
+    ),
+    capability(
         "layout-legend-patches",
         r#"
 Projects with a legend that gives a layer or class a patch of its own (`patches` on a legend element) require
@@ -2140,6 +2150,15 @@ A Stretch's or a Shaded Relief's colours at fixed values, stored as `stops`, lef
 saved `raster.symbology` step's `"stops"` (or its `"stepped": true` without `"stops"`), or by `"stops"` in a
 recorded relief preset's settings: an older reader would draw the ramp over the stretch instead, and save the
 layer without the values.
+"#,
+    ),
+    capability(
+        super::SIZE_LEGEND_VALUES,
+        r#"
+Values chosen for a legend of sizes (#3388), stored as `legend_values` on Proportional Symbols, a layer's or a
+saved style's, or on a size by field, or set by a saved `layer.symbology` or `layer.sizeBy` step's
+`"legendValues"`, where `null` and an empty list are none: an older reader would draw the legend's own three
+values and save the project without the ones chosen.
 "#,
     ),
 ];

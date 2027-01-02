@@ -11,10 +11,11 @@ use super::remote::{self, Remote};
 use super::{Batch, FeatureSampler, FeatureSource, GeometryLost, Lost, Reproject, Request, Sampler, SourceInfo, clamp_limit, stride};
 use crate::file_crs::FileCrs;
 use crate::raster::Crs;
-use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Shape, Value, Zm, wkb};
+use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Shape, Value, ValueRef, Zm, wkb};
 use flatgeobuf::geozero::{self, ColumnValue, CoordDimensions, GeomProcessor, GeozeroGeometry, PropertyProcessor, ToWkb, wkb::WkbWriter};
 use flatgeobuf::{ColumnType, FeatureProperties};
 use rustgis_geom::Extent;
+use std::borrow::Cow;
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -177,6 +178,8 @@ impl FgbOpen {
         }
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = src.peek_kind();
+            // Cancel stops the conversion of a curve, which then gives no type.
+            crate::progress::check()?;
         }
         Ok(src)
     }
@@ -446,7 +449,7 @@ impl FgbSource {
                 continue;
             }
             let room = (!late).then_some(&mut sample);
-            let Some((geometry, zm, geometry_lost)) = self.place_feature(f, kind, req, false, room, &mut out.skipped, &mut 0)? else {
+            let Some((geometry, zm, geometry_lost)) = self.place_feature(f, kind, req, false, room, None, &mut out.skipped, &mut 0)? else {
                 continue;
             };
             if !geometry.inside || (late && !sample.wants()) {
@@ -515,7 +518,7 @@ impl FgbSource {
             n += 1;
             let id = numbers.as_ref().and_then(|v| v.get(usize::try_from(n - 1).unwrap_or(usize::MAX)).copied()).unwrap_or(n);
             let Some((geometry, zm, GeometryLost { part, infinite, curved, .. })) =
-                self.place_feature(f, kind, req, area, None, &mut out.skipped, &mut unlocated)?
+                self.place_feature(f, kind, req, area, None, rows.workspace_check(), &mut out.skipped, &mut unlocated)?
             else {
                 continue;
             };
@@ -575,7 +578,8 @@ impl FgbSource {
     /// Places a decoded row and counts why it was left out. Area imports distinguish a missing
     /// location from a malformed record, while other reads keep their existing skipped count.
     /// Gives what the geometry lost too. A feature `sample` has no room for
-    /// ([`FeatureSampler::has_room`]) is left out without counting as skipped.
+    /// ([`FeatureSampler::has_room`]) is left out without counting as skipped. `check_workspace` is asked
+    /// for the memory of one with curves before they are converted.
     fn place_feature(
         &self,
         feature: &flatgeobuf::FgbFeature,
@@ -583,6 +587,7 @@ impl FgbSource {
         req: &Request,
         area: bool,
         sample: Option<&mut FeatureSampler>,
+        check_workspace: Option<&dyn Fn(usize) -> Result<()>>,
         skipped: &mut usize,
         unlocated: &mut usize,
     ) -> Result<Option<(super::Fitted, Option<Zm>, GeometryLost)>> {
@@ -594,6 +599,12 @@ impl FgbSource {
                 && !sample.has_room(body)
             {
                 return Ok(None);
+            }
+            // As segments they can take many times the memory of the encoding.
+            if let (Some(check), Some(body)) = (check_workspace, &body)
+                && wkb::has_curve(body)
+            {
+                check(crate::memory::allocation_block(body.capacity()).saturating_add(wkb::shape_workspace(body)))?;
             }
             body.map_or(Ok(None), |body| wkb::read(&body))?.map(Some)
         };
@@ -939,7 +950,8 @@ impl FgbSource {
             }
             let id = hits.items.get(this).map(|(_, i)| i + 1).unwrap_or(this as u64 + 1);
             let room = pick_first.then_some(&mut sample);
-            let Some((geometry, zm, geometry_lost)) = self.place_feature(feat, kind, req, area, room, &mut out.skipped, &mut unlocated)?
+            let Some((geometry, zm, geometry_lost)) =
+                self.place_feature(feat, kind, req, area, room, None, &mut out.skipped, &mut unlocated)?
             else {
                 continue;
             };
@@ -1503,9 +1515,17 @@ pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Counts from the completed pass only. Rows without geometry write no values.
+#[derive(Debug)]
+pub(crate) struct Written {
+    pub left_out: usize,
+    pub rounded: Vec<usize>,
+    pub unfit: Vec<usize>,
+}
+
 /// Writes FlatGeobuf with a spatial index to `out`, in `crs`'s coordinates: the features `feed`
 /// hands to the function it is given, a run at a time, their attributes named by `fields`.
-/// Returns how many were left out for having no geometry. The writer keeps each feature in a
+/// Returns the omitted row count and per-column numeric losses. The writer keeps each feature in a
 /// temporary file on native targets and holds the encoded features in memory on wasm. Index
 /// construction also holds bounds and an index entry per written feature on both targets.
 ///
@@ -1522,13 +1542,13 @@ pub(crate) fn write_features(
     crs: FileCrs,
     out: &mut dyn std::io::Write,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
-) -> Result<usize> {
+) -> Result<Written> {
     let crs = &crs;
     let mut holds = Holds::default();
     // Each run that starts again finds one of the three it didn't know of.
     for _ in 0..4 {
         match write_run(name, geometry_type, fields, crs, holds, out, feed)? {
-            Ok(left_out) => return Ok(left_out),
+            Ok(written) => return Ok(written),
             Err(found) => holds = found,
         }
     }
@@ -1587,6 +1607,20 @@ fn filled_bytes(zm: Option<&Zm>, dims: Dims, n: usize) -> usize {
     n.saturating_mul(lists).saturating_mul(size_of::<f64>())
 }
 
+/// `value` as a number or yes/no column of type `ty` holds it, `None` for null and for one it can't
+/// hold. A Double column takes a NaN or an infinity as it is.
+fn typed(ty: FieldType, value: ValueRef<'_>) -> Option<Value> {
+    match ty {
+        FieldType::Integer => super::parquet::int_cell(value).map(Value::Int),
+        FieldType::Double => match value {
+            ValueRef::Float(x) => Some(Value::Float(x)),
+            _ => value.as_f64().map(Value::Float),
+        },
+        FieldType::Boolean => super::parquet::bool_cell(value).map(Value::Bool),
+        FieldType::Text | FieldType::Date | FieldType::DateTime => None,
+    }
+}
+
 /// One run of [`write_features`] of a file that `holds` what is known so far: how many were left
 /// out, or, when the features turned out to need more, what the file holds then. With
 /// `mixed_points`, a point layer's geometry of another kind (a line, a polygon) is refused: a
@@ -1599,7 +1633,7 @@ fn write_run(
     holds: Holds,
     out: &mut dyn std::io::Write,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
-) -> Result<std::result::Result<usize, Holds>> {
+) -> Result<std::result::Result<Written, Holds>> {
     let Holds { mixed_points, dims } = holds;
     use flatgeobuf::geozero::wkb::Wkb;
     use flatgeobuf::{FgbCrs, FgbWriter, FgbWriterOptions, GeometryType as G};
@@ -1631,7 +1665,8 @@ fn write_run(
         };
         w.add_column(&f.name, t, |_, c| c.nullable = true);
     }
-    let (mut left_out, mut first_multi, mut again) = (0, None, None);
+    let mut written = Written { left_out: 0, rounded: vec![0; fields.len()], unfit: vec![0; fields.len()] };
+    let (mut first_multi, mut again) = (None, None);
     #[cfg(target_arch = "wasm32")]
     let mut staging = 0usize;
     let fed = feed(&mut |features| {
@@ -1645,7 +1680,7 @@ fn write_run(
         for feat in features {
             crate::progress::step(1)?;
             let Some(g) = &feat.geometry else {
-                left_out += 1;
+                written.left_out += 1;
                 continue;
             };
             if geometry_type == GeometryType::Point {
@@ -1692,6 +1727,28 @@ fn write_run(
             w.add_feature_geom(Wkb(wkb::encode_with(g, filled(feat.zm(), dims, g.coord_count()).as_ref())), |out| {
                 use flatgeobuf::geozero::PropertyProcessor;
                 for (i, (f, v)) in fields.iter().zip(&feat.attrs).enumerate() {
+                    // The column says how its bytes are read, whatever kind the value is.
+                    let held = match f.ty {
+                        FieldType::Integer | FieldType::Double | FieldType::Boolean => match typed(f.ty, v.view()) {
+                            Some(held) => {
+                                if f.ty == FieldType::Double && matches!(v, Value::Int(_)) && v.view().rounds_as_double() {
+                                    super::rounded_at(&mut written.rounded, i);
+                                }
+                                Cow::Owned(held)
+                            }
+                            None => {
+                                if !v.asks_null()
+                                    && let Some(count) = written.unfit.get_mut(i)
+                                {
+                                    *count += 1;
+                                }
+                                continue;
+                            }
+                        },
+                        FieldType::Text if !v.is_null() && !matches!(v, Value::Text(_)) => Cow::Owned(Value::Text(v.to_string())),
+                        _ => Cow::Borrowed(v),
+                    };
+                    let v = held.as_ref();
                     let r = match v {
                         Value::Null => continue,
                         Value::Int(x) => out.property(i, &f.name, &ColumnValue::Long(*x)),
@@ -1728,7 +1785,7 @@ fn write_run(
     }
     fed?;
     w.write(out).map_err(err)?;
-    Ok(Ok(left_out))
+    Ok(Ok(written))
 }
 
 #[cfg(test)]
@@ -2023,6 +2080,65 @@ mod geometry_fits_tests {
                 assert_eq!(said.len(), 1, "{kind:?}: {notes:?}");
             }
         }
+    }
+
+    /// A whole read asks for the memory of a curve's segments before it makes them, and for nothing of the
+    /// kind for a line.
+    #[test]
+    fn a_whole_read_asks_for_the_room_of_a_curve_before_it_is_converted() {
+        use super::super::{
+            open_bytes,
+            split::{SplitProgress, feature_bytes},
+        };
+        use std::cell::{Cell, RefCell};
+        let [arc, surface] = curves();
+        let line = Stored(GeometryKind::LineString, arc.1.clone(), vec![]);
+        // What was asked for before each feature, and its size.
+        let read = |row: &Stored, left: usize| {
+            let source = open_bytes("c.fgb", stored_file(row.0, &[row.clone(), row.clone()]), None).unwrap();
+            let (asked, given) = (Cell::new(0), RefCell::new(Vec::new()));
+            let check = |bytes: usize| {
+                asked.set(asked.get().max(bytes));
+                if bytes > left { Err(crate::DataError::Format("no room".into())) } else { Ok(()) }
+            };
+            let read = source
+                .visit_every_kind(&check, &|| left, &SplitProgress::default(), &mut |feature, _| {
+                    given.borrow_mut().push((asked.take(), feature_bytes(&feature)));
+                    Ok(())
+                })
+                .unwrap();
+            (read.map(|_| ()).map_err(|e| e.to_string()), given.into_inner())
+        };
+        for row in [&arc, &surface] {
+            let (whole, given) = read(row, usize::MAX);
+            whole.unwrap();
+            assert_eq!(given.len(), 2);
+            assert!(given.iter().all(|(asked, held)| asked >= held), "{given:?}");
+            let most = given[0].0;
+            assert_eq!(read(row, most), (Ok(()), given));
+            assert_eq!(read(row, most - 1), (Err("no room".into()), vec![]));
+        }
+        assert!(matches!(&read(&line, 0), (Ok(()), given) if given.len() == 2 && given.iter().all(|(asked, _)| *asked == 0)));
+    }
+
+    /// An opening that Cancel reaches while it looks for the type of a file that declares none says so,
+    /// rather than giving a source without one.
+    #[test]
+    fn cancel_ends_an_opening_that_looks_for_the_type() {
+        use crate::progress::{install, tests::Counted};
+        let arcs = (0..=6_000).flat_map(|i| [f64::from(i), f64::from(i % 2)]).collect();
+        let bytes = stored_file(GeometryKind::Unknown, &[Stored(GeometryKind::CircularString, arcs, vec![])]);
+        let mut stop = 0;
+        let source = loop {
+            let _run = install(Some(std::sync::Arc::new(Counted { after_checks: Some(stop), ..Default::default() })));
+            match super::super::open_bytes("c.fgb", bytes.clone(), None) {
+                Ok(source) => break source,
+                Err(e) => assert!(matches!(e, crate::DataError::Cancelled), "look {stop}: {e}"),
+            }
+            stop += 1;
+        };
+        assert_eq!(source.info().geometry_type, crate::GeometryType::Polyline, "look {stop}");
+        assert!(stop >= 2, "{stop}");
     }
 
     /// A view of curves is kept within its budget, from a file and by its address.

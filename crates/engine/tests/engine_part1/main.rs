@@ -3,6 +3,10 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod layer_masks_and_fill;
+mod streamed_layer_display;
+mod symbol_and_raster_styles;
+mod terrain_water_and_walls;
 use common::*;
 use rustgis_engine::{Project, Session, sample};
 use serde_json::{Value, json};
@@ -25,6 +29,7 @@ mod label_lock_pictures;
 mod labels_convert;
 mod layer_credit;
 mod layer_order;
+mod legend_values;
 mod map_credits;
 mod message_runs;
 #[path = "../../../../tests/support/ogc_server.rs"]

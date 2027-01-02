@@ -94,9 +94,13 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   smallest and largest (at first the field's range; give two maps the same ones to share a scale),
   and **Sizes** the marker sizes they take, in points (at first 4 to 28). A marker's area grows
   with its value, and values past either end take that end's size. Applying Proportional Symbols
-  again on the same field keeps the values and sizes. By command:
-  `layer.symbology {"type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40}`, or
-  later `layer.sizeBy {"maxSize": 30}`, which also takes `min` and `max`.
+  again on the same field keeps the values and sizes. The legend draws the smallest, middle and
+  largest value; **Legend values** chooses up to six others, such as round ones, each drawn at the
+  size the map gives it. One outside **Values** is kept and drawn at the nearest end's size, and a
+  notice says so; blank goes back to the three. By command:
+  `layer.symbology {"type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40, "legendValues": [1000000, 5000000, 20000000]}`, or
+  later `layer.sizeBy {"maxSize": 30}`, which also takes `min`, `max` and `legendValues` (`null`
+  for the three). A project that chooses them requires the `size-legend-values` capability.
 
 A point layer of Unique Values or Graduated Colors can also be sized by a number field, its classes
 keeping their colours: **Size by**, under **Rotation**, picks the field. Choose **Use field range**
@@ -110,7 +114,8 @@ draws no marker. A web style or web layer shared from it draws the classes' size
 while its points are aggregated into bins or drawn as a heat map, those are drawn instead, and that
 is said too.
 The legend lists the
-classes, then the smallest, middle and largest size. Switching to another renderer keeps the
+classes, then the smallest, middle and largest size, or the **Legend values** chosen as for
+Proportional Symbols. Switching to another renderer keeps the
 setting unused, for when you switch back; a **Size** by expression, if set, wins over it. By
 command:
 
@@ -280,8 +285,14 @@ range), and **Full Extent** zooms to them. A layer with [subtypes](editing.md#da
 by them. **Style › Styles** saves symbology as styles to reuse on other layers and in other
 projects.
 
-**Visibility ranges of many layers** are worked out and set by two commands, for scripts and
-agents (no button yet):
+**Visibility ranges of many layers** are set in one table: **Style › Visibility Range › Visibility
+Ranges…** lists every layer of the map with its **Out Beyond** and **In Beyond** scales. Type a scale
+as `1:50,000`, `50000` or `50k`; an empty box is no limit. **Suggest** works out from the features of
+each layer the scale it can be read from, puts it in **Out Beyond** and says why beside it. A layer
+that has a range keeps it unless **Also for layers that have a range** is ticked, and a box you typed
+in stays as it is. Nothing changes on the map until **Apply**, which sets the ticked rows in one Undo
+step; untick a row to leave its layer alone. Closing the window, or going to another map, drops what
+wasn't applied. Scripts and agents have the same two steps as commands:
 
 - `map.suggestScaleRanges` says from which scale each layer (`layers`: one or a list; none for all
   of them) can be read, and why, without changing the project. It measures the features: how far
@@ -301,8 +312,8 @@ agents (no button yet):
   1,000,000 cells, and a very long straight line in 1,000 pieces. The row's `reason` says so in each
   case, with how many places, how much line or how many line segments it is about, of all of them or
   of the sampled ones. It also counts what has no place on the globe, and says when a layer that is
-  `always` has a range it doesn't need, which `map.setScaleRanges` takes off. In the app the work is
-  on a thread of its own, with progress and **Cancel**.
+  `always` has a range it doesn't need, which `map.setScaleRanges` takes off. In the desktop app the
+  work is on a thread of its own, with progress and **Cancel**; in the browser the page waits for it.
 - `map.setScaleRanges` sets the ranges of many layers in one Undo step: `min` is **Out Beyond**,
   `max` is **In Beyond**, `null` takes a limit off, and one left out stays as it is (`layer.scaleRange`
   clears it). When one of them can't be set, none is.
@@ -1592,7 +1603,7 @@ query, time window and display filters hide (a tile layer, such as a WMS map, ta
 masked with `"mask"` in `map.addTiles`, or in `service.add` for a layer added as map tiles, such
 as a WMS or WMTS layer);
 **Display Filters** show different features at different scales (a SQL condition per scale
-range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds),
+range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds; the Layers pane and layout legends show a bar of these colours),
 as a heat map, or near points as clusters.
 **Extrusion** raises polygons by a constant height or numeric field (in metres), multiplied by
 **Factor**, with **Face Culling**, **Lighting** and **Cast Shadow** controls. It draws in an
