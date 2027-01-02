@@ -2,6 +2,13 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod imagery_workflows;
+mod mesh_exports;
+mod prepared_workflows;
+mod source_diagnostics;
+mod source_services;
+mod tile_exports;
+mod vector_export_notices;
 
 mod automation_and_log;
 mod checkpoints;
@@ -70,4 +77,5 @@ mod unread_settings;
 mod value_edit_copies;
 mod vertex_snap_identity;
 mod workflows;
+mod xlsx_places;
 mod zip_columns;

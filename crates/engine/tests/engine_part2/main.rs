@@ -3,12 +3,19 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[cfg(not(target_arch = "wasm32"))]
+mod data_interop;
+#[cfg(not(target_arch = "wasm32"))]
+mod geopackage_edits;
+mod raster_grid_tools;
+mod source_read_ahead;
 use common::*;
 use rustgis_engine::{Project, Session, sample};
 use serde_json::{Value, json};
 
 mod arc_grid;
 mod arcgis_pro;
+mod block_cell;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "../../../../tests/support/busy_server.rs"]
 mod busy_server;
