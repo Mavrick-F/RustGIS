@@ -160,6 +160,20 @@ impl Fields {
         self.layers.iter().filter(|l| !l.whole()).map(|l| json!({"layer": l.layer, "fields": l.names()})).collect()
     }
 
+    /// [`Self::given_for_map`] with what was chosen for layers of `s`'s map `hidden` since, for when
+    /// they are shown and the map is saved again.
+    pub fn given_with_hidden(&self, s: &Session, hidden: &[LayerFields]) -> Value {
+        let mut all = self.clone();
+        for was in hidden.iter().filter(|_| self.same_map(s)) {
+            if let Some(l) = s.map().layer(was.layer).filter(|l| l.instance_id() == was.instance) {
+                let mut now = LayerFields::of(l);
+                now.follow(was);
+                all.layers.push(now);
+            }
+        }
+        all.given_for_map()
+    }
+
     /// The `fields` of `share.webLayer`, null for every field.
     pub fn given_for_layer(&self) -> Value {
         self.layers.first().filter(|l| !l.whole()).map_or(Value::Null, |l| json!(l.names()))
@@ -285,10 +299,18 @@ impl Written {
         if self.files.is_empty() { None } else { self.files.get(&file(Path::new(path))?) }
     }
 
-    /// Which write of `path` was the last, to tell whether another has come since.
+    /// How many files were written, for [`Self::written_since`].
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn write_of(&self, path: &str) -> Option<u64> {
-        self.at(path).map(|f| f.0)
+    pub(super) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Whether the file at `path` was written since the session had written `count`. Where it is
+    /// gone, it can be any written since that is gone too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn written_since(&self, path: &str, count: u64) -> bool {
+        let now = file(Path::new(path));
+        self.files.iter().filter(|(_, (n, _))| *n > count).any(|(f, _)| now.as_ref().map_or_else(|| file(f).is_none(), |now| now == f))
     }
 
     /// The fields of the layers that the file at `path` leaves some out of, as the command that

@@ -112,7 +112,7 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) -> bool {
     });
     let mut params = match form.layer {
         Some((id, _)) => json!({"kind": "webLayer", "layer": id, "fields": form.fields.given_for_layer()}),
-        None => json!({"kind": "webMap", "fields": form.fields.given_for_map()}),
+        None => json!({"kind": "webMap", "fields": form.fields.given_with_hidden(&app.session, &form.hidden)}),
     };
     app.dialogs.share_fields = Some(form);
     let web = app.services.download.is_some();
@@ -259,6 +259,30 @@ mod tests {
             h.run_steps(4);
         }
         assert_eq!(ticked(&h), kept);
+    }
+
+    #[test]
+    fn what_was_ticked_for_a_layer_hidden_since_holds_once_it_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.html");
+        let mut h = opened("webMap");
+        let first = cities(&h)[0].clone();
+        untick(&mut h, &first);
+        h.state_mut().run("layer.visibility", json!({"layer": "Cities", "visible": false})).unwrap();
+        h.run_steps(4);
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.display().to_string()));
+        press(&mut h, "Share…");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.state().session.project.shared.is_empty() {
+            assert!(std::time::Instant::now() < end, "never shared: {:?}", h.state().dialogs.error);
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the background share
+        }
+        h.state_mut().run("layer.visibility", json!({"layer": "Cities", "visible": true})).unwrap();
+        h.state_mut().run("ui.share", json!({"kind": "webMap"})).unwrap();
+        h.run_steps(4);
+        let kept = ticked(&h);
+        assert!(!kept.is_empty() && !kept.contains(&first), "{kept:?}");
     }
 
     #[test]

@@ -1068,7 +1068,7 @@ fn share_work(
     if !s.project.shared.iter().any(|i| i.path == path) {
         check_shared_room(s)?;
     }
-    let last_write = s.shared_fields.write_of(&path);
+    let written = s.shared_fields.count();
     let project = s.project.clone();
     let constructions = s.constructions.clone();
     let active_layer = s.active_layer;
@@ -1136,7 +1136,7 @@ fn share_work(
                 return Err(format!("shared item {expected_id} was removed or replaced before the update finished"));
             }
             // A later share of it may have left out fields that this one has.
-            if s.shared_fields.write_of(&path) > last_write {
+            if s.shared_fields.written_since(&path, written) {
                 return Err(format!("{path} was shared again while this was being written, so this one was dropped"));
             }
             revalidate_store(s, store_snapshot.as_ref())?;
@@ -3478,6 +3478,48 @@ mod tests {
         assert!(s.project.shared.is_empty());
         assert_eq!(std::fs::read(&out).unwrap(), b"original");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A share that left fields out isn't replaced by one started before it, also once its file is gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_share_overtaken_by_a_later_one_is_dropped() {
+        use crate::cmd::exports::{export_land, export_start};
+        for (command, file, fields) in
+            [("share.webMap", "map.html", json!([{"layer": "Places", "fields": []}])), ("share.webLayer", "layer.zip", json!([]))]
+        {
+            for deleted in [false, true] {
+                let mut ds = Dataset::new("Places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+                ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Attr::Text("A".into())]);
+                let mut s = Session::new(crate::Project::default());
+                s.map_mut().add_dataset(ds);
+                let dir = std::env::temp_dir().join(format!("rustgis-share-overtaken-{deleted}-{file}-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let (out, other) = (dir.join(file), dir.join(format!("other-{file}")));
+                s.run(command, &json!({"layer": "Places", "path": out})).unwrap();
+                let begin = |s: &mut Session, path: &Path| {
+                    let run = export_start(s, command, &json!({"layer": "Places", "path": path})).unwrap();
+                    let started = run.started();
+                    (started, run.run(&rustgis_analysis::control::Control::stoppable()))
+                };
+                let (started, wrote) = begin(&mut s, &out);
+                s.run(command, &json!({"layer": "Places", "path": out, "fields": fields})).unwrap();
+                let held = std::fs::read(&out).unwrap();
+                if deleted {
+                    std::fs::remove_file(&out).unwrap();
+                }
+                let refused = export_land(&mut s, started, wrote).unwrap_err();
+                assert!(refused.contains("was shared again while"), "{refused}");
+                assert_eq!(std::fs::read(&out).ok(), (!deleted).then_some(held));
+
+                // One to a file of its own lands, whatever was shared meanwhile.
+                let (started, wrote) = begin(&mut s, &other);
+                s.run(command, &json!({"layer": "Places", "path": out, "fields": fields})).unwrap();
+                export_land(&mut s, started, wrote).unwrap();
+                assert!(other.exists());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     /// #6348: a finger pans and two pinch, which mouse events don't do, and buttons zoom.
