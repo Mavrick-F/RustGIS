@@ -1724,3 +1724,22 @@ fn a_browser_download_needing_a_converted_copy_past_its_room_is_refused() {
         assert!(s.take_gp_files().is_empty(), "{command} {file}");
     }
 }
+
+/// The Share dialogs start from the fields a download taken has, not from those of one refused.
+#[test]
+fn a_downloaded_shares_fields_are_remembered_once_it_is_taken() {
+    for refused in [Some("the browser refused it"), None] {
+        let mut s = Session::new(Project::default());
+        let fields = ["name", "note"].map(|f| Field::new(f, FieldType::Text)).to_vec();
+        let mut ds = Dataset::new("Sites", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Cell::Null, Cell::Null]);
+        let id = s.map_mut().add_dataset(ds);
+        s.queue_gp_files = true;
+        let pending = s.run("share.webLayer", &json!({"layer": "Sites", "path": "sites.zip", "fields": ["name"]})).unwrap();
+        let (_, _, delivered) = deliver(&mut s, &pending, refused);
+        assert_eq!(delivered.unwrap()["delivered"] == false, refused.is_some());
+        let ticks = crate::cmd::sharing::fields::to_choose(&s, Some(id)).unwrap();
+        let ticked: Vec<bool> = ticks.layers[0].fields.iter().map(|f| f.on).collect();
+        assert_eq!(ticked, [true, refused.is_some()]);
+    }
+}

@@ -252,10 +252,13 @@ pane), or the one `store` names. The browser has no data stores: a Share As comm
 
 - **Web Map** (`share.webMap`): an HTML page of visible layers (rasters as embedded images),
   pan and zoom (drag with the mouse or a finger; the wheel, two fingers or the **+** and **−**
-  buttons zoom), a layer list, and a pop-up for the feature clicked or tapped. It uses a flat Mercator view, not the project's
-  projection, and does not include the basemap's web tiles.
+  buttons zoom), a layer list, and a pop-up for the feature clicked or tapped. It uses a flat
+  Mercator view, not the project's projection, and does not include the basemap's web tiles.
+  **Share Web Map** asks which attributes the pop-ups show, every one ticked to begin with
+  ([leaving attributes out](#leaving-attributes-out)).
 - **Web Layer** (`share.webLayer`): the selected layer as a static OGC API – Features collection,
-  with its style and a viewer page, in a zip. **Geodata Service** (`share.geodataService`) writes
+  with its style and a viewer page, in a zip. **Share Web Layer** asks which attributes the
+  files have, as above. **Geodata Service** (`share.geodataService`) writes
   the map's non-raster, non-graphics layers and the project's standalone tables as collections.
   These are files, not running services with query or editing endpoints.
 - **Web Style** (`share.webStyle`): the selected layer's symbology as a MapLibre style (unique
@@ -288,6 +291,26 @@ pane), or the one `store` names. The browser has no data stores: a Share As comm
 (`share.saveWebMap`, `share.replaceWebLayer`, `share.saveWebScene`, `share.saveWebLinkChart`).
 The `item` parameter chooses the share by ID or name; omitting it uses the latest of that kind.
 **Upload File** (`share.upload`) copies a file into a data store; it does not upload to a remote server.
+
+### Leaving attributes out
+
+**Share Web Map** and **Share Web Layer** list each layer's attributes, all ticked the first time.
+The ones you untick are in none of the files: not the page, the collection, the GeoJSON or the
+style. The next share of the layer starts from the same ticks, until RustGIS is closed.
+
+- The page still draws each feature as the map does. Where an attribute left out sets a layer's
+  colours or sizes, people can tell something of its values from them: the dialog says so beside
+  it, and so does a notice. Share the layer with another symbology to avoid that.
+- A web layer with attributes left out numbers its features from 1, as their IDs can be the values
+  of a database key.
+- A web layer's style can't use an attribute the data lacks. It then draws every feature with one
+  symbol, or without labels, and a notice says which.
+- **Save Web Map** and **Replace Web Layer** leave the same attributes out again. They refuse when
+  the layers or their attributes aren't the ones you chose from: share the map or layer again, or
+  give `fields`.
+
+In a command, `fields` chooses them: `[{"layer": "Sites", "fields": ["name"]}]` for a web map, where
+a layer not given keeps every attribute, and `["name"]` for a web layer.
 
 After opening a project, register its data stores again before writing to them, and use
 **Share As** to choose each item's destination again before updating it. Saved share records do

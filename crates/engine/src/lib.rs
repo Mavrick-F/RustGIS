@@ -1320,6 +1320,8 @@ impl Drop for LivePostgisReservation {
 }
 
 pub struct Session {
+    /// The fields each shared web map and web layer has, never serialized.
+    pub(crate) shared_fields: cmd::sharing::fields::Written,
     pub(crate) constructions: construction::Cache,
     policy: policy::State,
     /// Project generation and trusted exact asset provenance, never serialized.
@@ -2490,6 +2492,7 @@ impl Session {
         let mut session = Session {
             project,
             new_map_basemap: None,
+            shared_fields: Default::default(),
             new_map_paper: None,
             new_map_view: (None, None),
             basemap_choices: 0,

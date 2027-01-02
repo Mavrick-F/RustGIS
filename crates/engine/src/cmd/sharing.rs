@@ -20,6 +20,9 @@ use super::exports::{Output, Parts};
 use super::{InputSource, ps};
 use crate::{CmdResult, CommandSpec as C, Session};
 
+pub mod fields;
+use fields::Fields;
+
 /// The kinds of share: (kind, extension, label).
 pub const KINDS: &[(&str, &str, &str)] = &[
     ("webMap", "html", "Web map"),
@@ -315,7 +318,7 @@ pub fn commands() -> Vec<C> {
         .roles(&[])
         .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .when(need_items)
-        .params(MANAGE);
+        .params(r#"{"item"?: id|name (default: the last of its kind), "map"?: re-share from another map, "fields"?: as share.webMap (default: those the page has; refused when its layers' fields have changed since some were left out)}"#);
     #[cfg(not(target_arch = "wasm32"))]
     let save_web_map = save_web_map.export("Save Web Map", save_web_map_work);
     let replace_web_layer = C::new("share.replaceWebLayer", "Replace Web Layer", "Publish › Manage", |s, p| {
@@ -326,7 +329,7 @@ pub fn commands() -> Vec<C> {
     .roles(&[])
     .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
     .when(need_items)
-    .params(r#"{"item"?: id|name (default: the last web layer), "layer"?: name|id of the layer replacing it (default: the one it was made from)}"#);
+    .params(r#"{"item"?: id|name (default: the last web layer), "layer"?: name|id of the layer replacing it (default: the one it was made from), "fields"?: as share.webLayer (default: those it has; refused when the layer's fields have changed since some were left out)}"#);
     #[cfg(not(target_arch = "wasm32"))]
     let replace_web_layer = replace_web_layer.export("Replace Web Layer", replace_web_layer_work);
     let upload_cmd = C::new("share.upload", "Upload File", "Publish › Manage", upload)
@@ -356,8 +359,8 @@ pub fn commands() -> Vec<C> {
     #[cfg(not(target_arch = "wasm32"))]
     let save_web_link_chart = save_web_link_chart.export("Save Web Link Chart", save_web_link_chart_work);
     vec![
-        share_as("share.webMap", "Web Map", web_map, r#"{"map"?: name (default: the active map), "path"?: "*.html" (default: the first data store)}"#),
-        share_as("share.webLayer", "Web Layer", web_layer, r#"{"layer"?: name, "path"?: "*.zip" (an OGC API Features collection with its style and a viewer)}"#),
+        share_as("share.webMap", "Web Map", web_map, r#"{"map"?: name (default: the active map), "path"?: "*.html" (default: the first data store), "fields"?: [{"layer": name|id, "fields": [the field names its pop-ups show]}] (the page doesn't hold the layer's other fields, though its colours may still tell their classes; default, and for a layer not given: every field)}"#),
+        share_as("share.webLayer", "Web Layer", web_layer, r#"{"layer"?: name, "path"?: "*.zip" (an OGC API Features collection with its style and a viewer), "fields"?: [the names of the fields it has] (the others are in none of its files, though the viewer's colours may still tell their classes; default: every field)}"#),
         share_as("share.webStyle", "Web Style", web_style_cmd, r#"{"layer"?: name, "path"?: "*.json" (a MapLibre style)}"#),
         share_as("share.locator", "Locator", locator_cmd, r#"{"layer"?: name, "fields"?: [fields searched] (default: text fields), "path"?: "*.rgisloc"}"#),
         share_as("share.geodataService", "Geodata Service", geodata, r#"{"map"?: name, "path"?: "*.zip" (every layer and table as OGC API Features collections)}"#),
@@ -374,6 +377,9 @@ pub fn commands() -> Vec<C> {
                     let mut v = serde_json::to_value(i).unwrap_or(Value::Null);
                     if i.remote.is_some() {
                         v["published"] = json!(i.published());
+                    }
+                    if let Some(fields) = s.shared_fields.listed(&i.path).filter(|_| i.this_session) {
+                        v["fields"] = fields;
                     }
                     v
                 })
@@ -531,11 +537,16 @@ fn share_bytes_inner(
     match kind {
         "webMap" => {
             let mut m = map_of(s, p)?;
+            let fields = fields::chosen(s, kind, p)?;
             m.layers.iter_mut().filter(|l| shared_layer("webMap", l)).try_for_each(|l| load_whole(s, l, out, &mut held))?;
+            if let Some(fields) = &fields {
+                m.layers.iter().try_for_each(|l| fields.check_read(l))?;
+            }
             let mut unplaced = Unplaced::default();
             let mut limited = 0usize;
             let mut renames = rustgis_data::io::FieldRenames::default();
-            let html = out.file(|w| write_web_map(w, &m, &m.name, &mut unplaced, &mut limited, feature_limit, &mut renames))?;
+            let html =
+                out.file(|w| write_web_map(w, &m, &m.name, &mut unplaced, &mut limited, (feature_limit, fields.as_ref()), &mut renames))?;
             unplaced.say(s, "The web map");
             say_unmasked(s, "the web map", &masked_layers(&m, m.layers.iter().filter(|l| l.visible)));
             say_unblended(s, "the web map", m.layers.iter().filter(|l| l.visible));
@@ -552,15 +563,20 @@ fn share_bytes_inner(
         }
         "webLayer" => {
             let mut l = layer_of(s, p)?;
+            let fields = fields::chosen(s, kind, p)?;
             load_whole(s, &mut l, out, &mut held)?;
+            if let Some(fields) = &fields {
+                fields.check_read(&l)?;
+            }
             let mut unplaced = Unplaced::default();
             let mut limited = 0usize;
-            let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, feature_limit)?;
+            let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, (feature_limit, fields.as_ref()))?;
             unplaced.say(s, "The web layer");
             let masked = masked_layers(s.map(), [&l]);
             say_unmasked(s, "the web layer", &masked);
             say_unblended(s, "the web layer", [&l]);
-            if let Some(note) = rustgis_data::io::geojson_names_note(&l.dataset, &l.name) {
+            let keep = |name: &str| fields.as_ref().is_none_or(|f| f.keeps(l.id, name));
+            if let Some(note) = rustgis_data::io::geojson_names_note_of(&l.dataset, &l.name, keep) {
                 s.say(note);
             }
             if limited > 0 {
@@ -603,7 +619,7 @@ fn share_bytes_inner(
             layers.extend(s.project.tables.iter().map(|t| &t.dataset));
             let mut unplaced = Unplaced::default();
             let mut parts = out.parts();
-            ogc_entries(&mut parts, &m.name, &layers, &mut unplaced)?;
+            ogc_entries(&mut parts, &m.name, &layers, false, &mut unplaced)?;
             let zip = parts.zip()?;
             let name = m.name.clone();
             let mut renames = rustgis_data::io::FieldRenames::default();
@@ -725,6 +741,7 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
         return download_share(s, p, kind);
     }
     let written = s.notice_mark();
+    let fields = fields::chosen(s, kind, p)?;
     let ((name, bytes, source), chart_note) =
         if kind == "linkChart" { link_chart_item(s, p, Output::UNLIMITED)? } else { (share_bytes(s, kind, p)?, None) };
     let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
@@ -740,6 +757,7 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
         make_room(s)?;
     }
     rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
+    s.shared_fields.record(&path, fields);
     s.retain_written_notices(written);
     let t = now();
     let shared = &mut s.project.shared;
@@ -785,6 +803,7 @@ fn download_share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
     target(s, p, "", "")?;
     super::exports::download_command(s, &format!("share.{kind}"), p, |s, out| {
         let path = out.path;
+        let fields = fields::chosen(s, kind, p)?;
         let ((name, bytes, _), chart_note) =
             if kind == "linkChart" { link_chart_item(s, p, out)? } else { (share_bytes_within(s, kind, p, out)?, None) };
         note_label_classes(s, kind, p);
@@ -796,14 +815,17 @@ fn download_share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
         let done = format!(
             "Shared {name} as the download {path}; it isn't listed under Jobs, as the web app can't update a downloaded file (share it again to replace it)"
         );
-        Ok(super::exports::Made { done: Some(done), ..super::exports::Made::new(bytes, answer) })
+        let file = path.to_string();
+        let taken: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s| s.shared_fields.record(&file, fields));
+        Ok(super::exports::Made { done: Some(done), taken: Some(taken), ..super::exports::Made::new(bytes, answer) })
     })
 }
 
 /// Re-shares an item in place, from its source or a new one.
 fn update_item(s: &mut Session, p: &Value, kind: &str, new_source: Option<&str>) -> CmdResult {
     refuse_update(s, kind)?;
-    let q = update_params(s, p, kind, new_source)?;
+    let mut q = update_params(s, p, kind, new_source)?;
+    fields::again(s, kind, p, &mut q)?;
     share(s, &q, kind)
 }
 
@@ -1024,6 +1046,7 @@ fn share_work(
         return Err("the browser downloads shares directly instead of running a background export".into());
     }
     let name_hint = share_name(s, p, kind)?;
+    let fields = fields::chosen(s, kind, p)?;
     let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
     let path = target(s, p, &name_hint, ext)?;
     let store_snapshot = selected_store(s, p);
@@ -1035,6 +1058,7 @@ fn share_work(
     if !s.project.shared.iter().any(|i| i.path == path) {
         check_shared_room(s)?;
     }
+    let last_write = s.shared_fields.write_of(&path);
     let project = s.project.clone();
     let constructions = s.constructions.clone();
     let active_layer = s.active_layer;
@@ -1101,6 +1125,10 @@ fn share_work(
             {
                 return Err(format!("shared item {expected_id} was removed or replaced before the update finished"));
             }
+            // A later share of it may have left out fields that this one has.
+            if s.shared_fields.write_of(&path) != last_write {
+                return Err(format!("{path} was shared again while this was being written, so this one was dropped"));
+            }
             revalidate_store(s, store_snapshot.as_ref())?;
             reject_if_upload_active(&path, canonical_key)?;
             if let Some(other_item) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
@@ -1116,6 +1144,7 @@ fn share_work(
                 let _probe = rustgis_analysis::control::install_progress(control);
                 file.commit().map_err(|e| super::exports::io_error(&e, &path))?;
             }
+            s.shared_fields.record(&path, fields);
             let written_before = s.notice_mark();
             super::exports::say_coded(
                 s,
@@ -1211,14 +1240,16 @@ fn link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Work, Strin
 #[cfg(not(target_arch = "wasm32"))]
 fn save_web_map_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
     refuse_update(s, "webMap")?;
-    let (item_id, q) = update_item_params(s, p, "webMap", ps(p, "map"))?;
+    let (item_id, mut q) = update_item_params(s, p, "webMap", ps(p, "map"))?;
+    fields::again(s, "webMap", p, &mut q)?;
     share_work(s, &q, "webMap", "Save Web Map", Some(item_id))
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn replace_web_layer_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
     refuse_update(s, "webLayer")?;
     let layer = super::given_layer_name(s.map(), p, "layer")?.map(str::to_string);
-    let (item_id, q) = update_item_params(s, p, "webLayer", layer.as_deref())?;
+    let (item_id, mut q) = update_item_params(s, p, "webLayer", layer.as_deref())?;
+    fields::again(s, "webLayer", p, &mut q)?;
     share_work(s, &q, "webLayer", "Replace Web Layer", Some(item_id))
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -1661,8 +1692,10 @@ fn css(c: Rgba) -> String {
 /// A layer's visible features as GeoJSON, each with its drawn style: in longitude/latitude,
 /// whatever system the layer holds its coordinates in. One with a place that can't be given there
 /// is left out, counted in `unplaced`; visible features past `budget` are counted in `limited`.
+/// Its properties are the fields whose name there `keep` takes.
 fn styled_features(
     l: &Layer,
+    keep: &dyn Fn(&str) -> bool,
     budget: &mut usize,
     unplaced: &mut Unplaced,
     limited: &mut usize,
@@ -1695,6 +1728,7 @@ fn styled_features(
     let styler = l.styler(None);
     // Use the same property names as the web layer's GeoJSON and collection items.
     let names = rustgis_data::io::geojson_names(&l.dataset.fields);
+    let kept: Vec<_> = names.iter().enumerate().filter(|(_, name)| keep(name)).collect();
     for (row, ft) in l.dataset.features.rows().enumerate() {
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         if *budget == 0 {
@@ -1711,7 +1745,7 @@ fn styled_features(
         };
         let sym = styler.symbol(row);
         let props: serde_json::Map<String, Value> =
-            names.iter().enumerate().map(|(i, name)| (name.to_string(), json!(l.dataset.value(row, i).to_string()))).collect();
+            kept.iter().map(|(i, name)| (name.to_string(), json!(l.dataset.value(row, *i).to_string()))).collect();
         each(json!({
             "type": "Feature",
             "geometry": rustgis_data::io::geometry_to_geojson(&g),
@@ -1726,14 +1760,15 @@ fn styled_features(
 /// A self-contained web map page: the map's layers (rasters as images) drawn on a canvas in Web
 /// Mercator, with pan, zoom, a layer list and pop-ups. No libraries or server. Its layers are
 /// written to `page` as they are made, so a page held to a limit stops there.
-/// Visible features past the page's feature limit are counted in `limited`.
+/// Visible features past the page's feature limit are counted in `limited`. Its layers
+/// have the fields that `fields` keeps.
 fn write_web_map(
     page: &mut dyn std::io::Write,
     m: &Map,
     title: &str,
     unplaced: &mut Unplaced,
     limited: &mut usize,
-    feature_limit: usize,
+    (feature_limit, fields): (usize, Option<&Fields>),
     renames: &mut rustgis_data::io::FieldRenames,
 ) -> Result<(), String> {
     let failed = |e: std::io::Error| e.to_string();
@@ -1792,13 +1827,14 @@ const L=["#,
             // A feature at a time, its members in the order a whole layer's value has them.
             write!(page, r#"{separator}{{"features":["#).map_err(failed)?;
             let mut between = "";
-            styled_features(l, &mut budget, unplaced, limited, |feature| {
+            let keep = |name: &str| fields.is_none_or(|f| f.keeps(l.id, name));
+            styled_features(l, &keep, &mut budget, unplaced, limited, |feature| {
                 write!(page, "{between}{}", script_json(&feature)).map_err(failed)?;
                 between = ",";
                 Ok(())
             })?;
             if !between.is_empty() {
-                renames.add_geojson(&l.dataset);
+                renames.add_geojson_of(&l.dataset, keep);
             }
             write!(page, r#"],"name":{}}}"#, script_json(&json!(l.name))).map_err(failed)?;
         }
@@ -1943,11 +1979,16 @@ fn note_strokes(s: &mut Session, kind: &str, p: &Value) {
 /// for it, and has no labels when Default is hidden (though the layer's labels are on). Run once
 /// the share is made, so its own notice comes after the one saying it's made.
 pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
+    fields::note(s, kind, p);
     if !matches!(kind, "webLayer" | "webStyle") {
         return;
     }
+    let Ok(mut styled) = layer_of(s, p) else { return };
+    if let Ok(Some(fields)) = fields::chosen(s, kind, p) {
+        styled = fields::kept(&styled, &fields).0;
+    }
     // Unique Values by expression: the style draws every feature with the other values' symbol.
-    let classes = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).filter(|l| l.renderer.expression().is_some()).map(|l| {
+    let classes = Some(&styled).filter(|l| l.renderer.expression().is_some()).map(|l| {
         let which = match &l.renderer {
             Renderer::Unique { other, .. } if other.draws(l.geometry_type()) => "its other values'",
             _ => "its first class's",
@@ -1961,7 +2002,7 @@ pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
     // sizes. A line layer's widths are written growing in a straight line (#3684): grown by area
     // on the map, that is an approximation.
     let mut widths = None;
-    let sized = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).and_then(|l| {
+    let sized = Some(&styled).and_then(|l| {
         let by = l.size_by.as_ref().filter(|_| rustgis_map::symbol_by::SizeBy::applies_to(l))?;
         if !rustgis_map::symbol_by::SizeBy::sets_widths(l) {
             return Some(format!("{}'s style draws its points at their classes' sizes: their sizes by {} aren't in it.", l.name, by.field));
@@ -1987,7 +2028,7 @@ pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
     if let Some(text) = widths {
         s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text.into());
     }
-    let Some(l) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).filter(|l| l.labels.enabled) else { return };
+    let Some(l) = Some(&styled).filter(|l| l.labels.enabled) else { return };
     let n = l.labels.classes.len().min(MAX_LABEL_CLASSES);
     let clause = l.labels.default.where_.as_deref().is_some_and(|w| !w.trim().is_empty());
     // A Default class without a field has no labels in the style: by a text expression alone, or
@@ -2242,8 +2283,8 @@ fn zoom_range(l: &Layer) -> (Option<f32>, Option<f32>) {
 }
 
 /// Static OGC API – Features collections (landing page, conformance, collections and their
-/// items), added to the archive's `parts`.
-fn ogc_entries(parts: &mut Parts<'_>, title: &str, layers: &[&Dataset], unplaced: &mut Unplaced) -> Result<(), String> {
+/// items), added to the archive's `parts`; `numbered` as in `write_geojson_numbered_in_lonlat`.
+fn ogc_entries(parts: &mut Parts<'_>, title: &str, layers: &[&Dataset], numbered: bool, unplaced: &mut Unplaced) -> Result<(), String> {
     let total_features: usize = layers.iter().map(|ds| ds.features.len()).sum();
     rustgis_data::progress::begin(total_features);
     let mut cols = Vec::new();
@@ -2275,7 +2316,12 @@ fn ogc_entries(parts: &mut Parts<'_>, title: &str, layers: &[&Dataset], unplaced
         // is converted as it is written, with no converted copy of the layer.
         let mut lost = 0;
         parts.make(format!("collections/{id}/items.json"), |w| {
-            lost = rustgis_data::io::write_geojson_items_in_lonlat(ds, w).map_err(|e| e.to_string())?;
+            let written = if numbered {
+                rustgis_data::io::write_geojson_numbered_in_lonlat(ds, true, w)
+            } else {
+                rustgis_data::io::write_geojson_items_in_lonlat(ds, w)
+            };
+            lost = written.map_err(|e| e.to_string())?;
             Ok(())
         })?;
         unplaced.add(&ds.name, lost);
@@ -2296,17 +2342,27 @@ fn web_layer_zip(
     unplaced: &mut Unplaced,
     limited: &mut usize,
     out: Output<'_>,
-    feature_limit: usize,
+    (feature_limit, fields): (usize, Option<&Fields>),
 ) -> Result<Vec<u8>, String> {
     let mut parts = out.parts();
-    ogc_entries(&mut parts, &l.name, &[&l.dataset], unplaced)?;
-    parts.make("style.json".into(), |w| serde_json::to_writer_pretty(w, &web_style(l)).map_err(|e| e.to_string()))?;
+    // The page draws by the whole layer; the data and the style have only the fields kept.
+    let kept = fields.map(|f| fields::kept(l, f).0);
+    let data = kept.as_ref().unwrap_or(l);
+    // A feature's id can be the value of a field left out.
+    let numbered = data.dataset.fields.len() < l.dataset.fields.len();
+    ogc_entries(&mut parts, &l.name, &[&data.dataset], numbered, unplaced)?;
+    parts.make("style.json".into(), |w| serde_json::to_writer_pretty(w, &web_style(data)).map_err(|e| e.to_string()))?;
     let src = safe(&l.name);
     // The same features as the collection's items, counted there (suppress progress counting so
     // the second GeoJSON pass does not overcount progress, #5016).
     parts.make(format!("{src}.geojson"), |w| {
         rustgis_data::progress::without_counting(|| {
-            rustgis_data::io::write_geojson_in_lonlat(&l.dataset, w).map(drop).map_err(|e| e.to_string())
+            let written = if numbered {
+                rustgis_data::io::write_geojson_numbered_in_lonlat(&data.dataset, false, w)
+            } else {
+                rustgis_data::io::write_geojson_in_lonlat(&data.dataset, w)
+            };
+            written.map(drop).map_err(|e| e.to_string())
         })
     })?;
     let mut m = s.map().clone();
@@ -2322,7 +2378,7 @@ fn web_layer_zip(
     }
     // The page's features are the same, already counted by the collection.
     parts.make("index.html".into(), |w| {
-        write_web_map(w, &m, &l.name, &mut Unplaced::default(), limited, feature_limit, &mut Default::default())
+        write_web_map(w, &m, &l.name, &mut Unplaced::default(), limited, (feature_limit, fields), &mut Default::default())
     })?;
     parts.zip()
 }

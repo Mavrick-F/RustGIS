@@ -164,6 +164,7 @@ mod searchbox;
 mod serviceui;
 mod sessionlog;
 mod shapeconvert;
+mod sharefields;
 mod shortcutfile;
 mod shortcutui;
 mod showme;
@@ -3533,6 +3534,18 @@ impl RustGisApp {
         #[cfg(target_arch = "wasm32")]
         let picked = dialogs::pick_save(name, exts, label);
         then(self, picked)
+    }
+
+    /// Marks the open export dialog `name` as waiting for its file, for [`export_dialog_answered`].
+    fn export_asked(&mut self, name: &'static str) -> Result<(u64, &'static str, u64), String> {
+        if self.dialogs.export_picking {
+            return Err(tl!("A file picker is already open.").to_string());
+        }
+        let request = self.export_request_next;
+        self.export_request_next = self.export_request_next.wrapping_add(1);
+        self.dialogs.export_picking = true;
+        self.dialogs.export_request = Some(request);
+        Ok((self.dialogs.opened, name, request))
     }
 
     /// Asks for a folder, optionally with the system dialog's title.
@@ -8817,8 +8830,10 @@ impl RustGisApp {
                         for note in notes {
                             self.session.say(note);
                         }
+                        rustgis_engine::cmd::sharing::fields::downloaded(&mut self.session, kind, p, &name);
                     } else {
                         rollback_offline_areas(self, &made_areas);
+                        return Ok(json!({"offered": false}));
                     }
                     // An offline area made for the package is a change to the project, to be saved:
                     // Bring Back needs it. (Saving here runs no command, so nothing else marks it.)
@@ -9110,13 +9125,29 @@ impl RustGisApp {
                     "linkChart" => "share.linkChart",
                     k => return Err(format!("unknown share '{k}'")),
                 };
+                // Without their fields, these two ask for them.
+                let asks = sharefields::DIALOGS.iter().find(|(k, _)| *k == kind).map(|(_, dialog)| *dialog);
+                if let Some(dialog) = asks.filter(|_| p.get("fields").is_none()) {
+                    self.dialogs.open(dialog, &self.session)?;
+                    return Ok(Value::Null);
+                }
+                let mut base = json!({});
+                for given in ["fields", "layer"] {
+                    if let Some(v) = p.get(given).filter(|_| asks.is_some()) {
+                        base[given] = v.clone();
+                    }
+                }
                 if self.services.download.is_some() {
-                    return self.run("ui.saveItem", json!({"kind": kind}));
+                    base["kind"] = json!(kind);
+                    return self.run("ui.saveItem", base);
                 }
                 let (ext, label) = rustgis_engine::cmd::sharing::KINDS.iter().find(|k| k.0 == kind).map_or(("bin", "File"), |k| (k.1, k.2));
                 let layer_kind = matches!(kind, "webLayer" | "webStyle" | "locator");
-                let layer =
-                    self.session.active_layer.and_then(|id| self.session.map().layer(id)).map(|l| (l.id, l.instance_id(), l.name.clone()));
+                let given = base.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok());
+                let layer = given
+                    .or(self.session.active_layer)
+                    .and_then(|id| self.session.map().layer(id))
+                    .map(|l| (l.id, l.instance_id(), l.name.clone()));
                 if layer_kind && layer.is_none() {
                     return Err(tl!("select a layer in the Layers pane first").to_string());
                 }
@@ -9124,13 +9155,26 @@ impl RustGisApp {
                     .unwrap_or_else(|| "shared".into());
                 let suggested = format!("{name}.{ext}");
                 let owner = dialogs::MapOwner::of(&self.session);
+                let dialog = asks.filter(|dialog| self.dialogs.open == Some(*dialog)).map(|name| self.export_asked(name)).transpose()?;
+                let asked = self.dialogs.share_fields.as_ref().filter(|_| dialog.is_some()).map(|form| form.fields.clone());
                 return self.ask_save(&suggested, &[ext], tl!(label), move |app, picked| {
+                    let dialog_ok = export_dialog_answered(app, dialog);
                     if let Some(path) = picked {
+                        if !dialog_ok {
+                            stale_pick(app, tl!("the Share dialog"));
+                            return Ok(Value::Null);
+                        }
                         if !owner.holds(&app.session) {
                             stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
-                        let mut params = json!({"path": path});
+                        // A layer or field that has come since would go in the file without being asked about.
+                        if asked.is_some_and(|asked| !sharefields::still_shown(app, &asked)) {
+                            stale_pick(app, tl!("the layers or their fields"));
+                            return Ok(Value::Null);
+                        }
+                        let mut params = base;
+                        params["path"] = json!(path);
                         // Only a layer's kinds depend on the active layer; a map-level share doesn't.
                         if layer_kind {
                             let alive = layer
@@ -9141,6 +9185,9 @@ impl RustGisApp {
                                 return Ok(Value::Null);
                             };
                             params["layer"] = json!(id);
+                        }
+                        if dialog.is_some() {
+                            return export_pick_started(app, cmd, params, true);
                         }
                         return app.run(cmd, params);
                     }
@@ -9689,16 +9736,7 @@ impl RustGisApp {
                 } else {
                     None
                 };
-                if dialog_name.is_some() && self.dialogs.export_picking {
-                    return Err(tl!("A file picker is already open.").to_string());
-                }
-                let dialog = dialog_name.map(|name| {
-                    let request = self.export_request_next;
-                    self.export_request_next = self.export_request_next.wrapping_add(1);
-                    self.dialogs.export_picking = true;
-                    self.dialogs.export_request = Some(request);
-                    (self.dialogs.opened, name, request)
-                });
+                let dialog = dialog_name.map(|name| self.export_asked(name)).transpose()?;
                 let base = json!({
                     "mode": p.get("mode").cloned(),
                     "tableName": p.get("tableName").cloned(),
@@ -18953,6 +18991,29 @@ mod desktop_path_picker_tests {
         inbox.lock().unwrap().push(PickedPaths { purpose, paths: Vec::new(), kept });
         app.take_picked_paths(&ctx);
         assert!(app.ui.pending_dxf.is_empty());
+    }
+
+    #[test]
+    fn a_layer_shown_while_a_web_maps_file_is_picked_is_not_shared_unasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.html");
+        for shown in [true, false] {
+            let (mut app, inbox, asked) = app_with_path_picker();
+            for l in &mut app.session.map_mut().layers {
+                l.visible = l.name == "Cities";
+            }
+            app.run("ui.share", json!({"kind": "webMap"})).unwrap();
+            app.run("ui.share", json!({"kind": "webMap", "fields": []})).unwrap();
+            app.run("layer.visibility", json!({"layer": "Countries", "visible": shown})).unwrap();
+            let purpose = asked.lock().unwrap().last().cloned().unwrap();
+            inbox.lock().unwrap().push(PickedPaths::new(&purpose, vec![path.clone()]));
+            app.take_picked_paths(&egui::Context::default());
+            assert_eq!(app.dialogs.open.is_some(), shown, "the dialog stays to ask again: {:?}", app.dialogs.error);
+            assert!(!app.dialogs.export_picking);
+            if shown {
+                assert!(!path.exists());
+            }
+        }
     }
 
     #[test]

@@ -21,6 +21,10 @@ Based on the RustGIS user guide, Sharing (`read_doc` `{"page": "user-guide/shari
   **data store**: `share.dataStore` with no parameters lists them, and `{"name", "path"}` adds a
   folder as one.
 - Before sharing, get the map right: symbology, labels, the layers' visibility and the view.
+- A web map or web layer holds every attribute of its layers. Where some may be private (names,
+  phone numbers, internal notes), ask which to share and give `"fields"`: for `share.webMap`
+  `[{"layer": L, "fields": ["name"]}]`, for `share.webLayer` `["name"]`. The others aren't in the
+  files, but say so if a layer's colours or sizes are set by one: the page still shows those.
 - `share.jobs` lists what was shared. `share.saveWebMap` and `share.replaceWebLayer` update a share
   in place.
 

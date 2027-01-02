@@ -612,13 +612,13 @@ share.linkChart relationship? path?
 share.locator layer? fields? path?
 share.publishGeoLens layer? connection item? update? accept? target? map? description? tags? sharing? shareWithGroups? styling?
 share.removeItem item
-share.replaceWebLayer item? layer?
+share.replaceWebLayer item? layer? fields?
 share.saveWebLinkChart item? relationship?
-share.saveWebMap item? map?
+share.saveWebMap item? map? fields?
 share.saveWebScene item? map?
 share.upload path store?
-share.webLayer layer? path?
-share.webMap map? path?
+share.webLayer layer? path? fields?
+share.webMap map? path? fields?
 share.webScene map? path?
 share.webStyle layer? path?
 share.webTool model? path?

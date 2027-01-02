@@ -108,6 +108,8 @@ const DIALOGS: &[&str] = &[
     "addDatabase",
     "zarr",
     "exportLayer",
+    "shareWebMap",
+    "shareWebLayer",
     "saveProject",
     "exportOrbit",
     "publicationWizard",

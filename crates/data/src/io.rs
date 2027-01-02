@@ -5590,21 +5590,30 @@ pub fn write_geojson(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> 
 /// ([`Dataset::in_lonlat_leaving_out`]), each feature converted as it is written, so that copy is
 /// never held. Returns how many were written without their geometry.
 pub fn write_geojson_in_lonlat(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
-    geojson_in_lonlat(ds, false, out)
+    geojson_in_lonlat(ds, false, false, out)
 }
 
 /// [`write_geojson_in_lonlat`] for an OGC API Features `items` document, which also says how many
 /// features it returns (`numberReturned`).
 pub fn write_geojson_items_in_lonlat(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
-    geojson_in_lonlat(ds, true, out)
+    geojson_in_lonlat(ds, true, false, out)
 }
 
-fn geojson_in_lonlat(ds: &Dataset, items: bool, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
+/// [`write_geojson_in_lonlat`], or with `items` [`write_geojson_items_in_lonlat`], with the features
+/// numbered from 1 in place of their ids: a database layer's are the values of its key, which an
+/// export without that field mustn't have.
+pub fn write_geojson_numbered_in_lonlat(ds: &Dataset, items: bool, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
+    geojson_in_lonlat(ds, items, true, out)
+}
+
+fn geojson_in_lonlat(ds: &Dataset, items: bool, numbered: bool, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
     let heights = ds.heights_to(Crs::LonLat).checked().map_err(DataError::of_conversion)?;
     crate::progress::check()?;
     let tally = Cell::default();
-    write_geojson_of(ds, Walk::in_lonlat(ds, &to, Some(&heights)).rows(Some(&tally)), items, None, out)?;
+    let rows = Walk::in_lonlat(ds, &to, Some(&heights)).rows(Some(&tally));
+    let rows = rows.zip(1..).map(|(row, n)| if numbered { Row { id: n, ..row } } else { row });
+    write_geojson_of(ds, rows, items, None, out)?;
     Ok(tally.get().unplaced)
 }
 
@@ -11529,6 +11538,15 @@ pub fn geojson_names_note(ds: &Dataset, target: &str) -> Option<crate::loss::Not
     geojson_written_names_note(&ds.fields, ds.features.len(), target)
 }
 
+/// [`geojson_names_note`] of an export with only the fields whose name there `keep` takes.
+pub fn geojson_names_note_of(ds: &Dataset, target: &str, keep: impl Fn(&str) -> bool) -> Option<crate::loss::Note> {
+    let mut changes = FieldRenames::default();
+    if !ds.features.is_empty() {
+        changes.add(None, ds.fields.iter().zip(geojson_names(&ds.fields)).filter(|(_, name)| keep(name)));
+    }
+    changes.note(target, GEOJSON_NAMES)
+}
+
 /// A chunked export has the schema and count separately. A collection without features
 /// writes no property names.
 pub(crate) fn geojson_written_names_note(fields: &[Field], written: usize, target: &str) -> Option<crate::loss::Note> {
@@ -11544,7 +11562,7 @@ const GEOJSON_NAMES: &str = "GeoJSON (unique property names)";
 /// describes, or `None` when every name is kept.
 fn names_note(fields: &[Field], names: Vec<impl AsRef<str>>, target: &str, what: &str) -> Option<crate::loss::Note> {
     let mut changes = FieldRenames::default();
-    changes.add(None, fields, names);
+    changes.add(None, fields.iter().zip(names));
     changes.note(target, what)
 }
 
@@ -11558,8 +11576,14 @@ pub struct FieldRenames {
 impl FieldRenames {
     /// Count a layer once if it contributed properties to a GeoJSON package or web map.
     pub fn add_geojson(&mut self, ds: &Dataset) {
+        self.add_geojson_of(ds, |_| true);
+    }
+
+    /// [`Self::add_geojson`] of a layer that contributed only the fields whose name there `keep` takes.
+    pub fn add_geojson_of(&mut self, ds: &Dataset, keep: impl Fn(&str) -> bool) {
         if !ds.features.is_empty() {
-            self.add(Some(&ds.name), &ds.fields, geojson_names(&ds.fields));
+            let names = geojson_names(&ds.fields);
+            self.add(Some(&ds.name), ds.fields.iter().zip(names).filter(|(_, name)| keep(name)));
         }
     }
 
@@ -11571,8 +11595,8 @@ impl FieldRenames {
     // A name read from a file, like a path or layer name, can hold anything, at any length: the
     // notice stays one line, reads in the order it is written, and copies no more of a field name
     // than it shows.
-    fn add(&mut self, layer: Option<&str>, fields: &[Field], names: Vec<impl AsRef<str>>) {
-        for (field, name) in fields.iter().zip(names) {
+    fn add<'a>(&mut self, layer: Option<&str>, fields: impl IntoIterator<Item = (&'a Field, impl AsRef<str>)>) {
+        for (field, name) in fields {
             let (old, new) = (field.name.as_str(), name.as_ref());
             if old == new {
                 continue;

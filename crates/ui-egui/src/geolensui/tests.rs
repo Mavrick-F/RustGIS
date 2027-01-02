@@ -289,8 +289,8 @@ fn show_in_ribbon(h: &mut Harness<'static, RustGisApp>, label: &str) {
     }
 }
 
-/// Publish › Share As › Web Layer is a split button: its main part asks where to save the web
-/// layer file, and its arrow has To GeoLens…, which opens the pane. View › Windows has it too.
+/// Publish › Share As › Web Layer is a split button: its main part asks which fields the web
+/// layer has and then where to save its file, and its arrow has To GeoLens…, which opens the pane. View › Windows has it too.
 #[test]
 fn web_layers_arrow_opens_the_pane() {
     let mut h = harness();
@@ -305,6 +305,9 @@ fn web_layers_arrow_opens_the_pane() {
     assert_eq!(h.query_all_by_label("Web Layer").count(), 1, "the file share keeps its button");
     show_in_ribbon(&mut h, "Web Layer options");
     click(&mut h, "Web Layer");
+    assert_eq!(h.state().dialogs.open, Some("shareWebLayer"));
+    assert!(asked.lock().unwrap().is_empty(), "the fields come before the file");
+    click(&mut h, "Share…");
     let purpose = asked.lock().unwrap().first().cloned().expect("the main part asks where to save");
     let file = crate::filedialog::Prompt {
         title: None,
@@ -315,6 +318,8 @@ fn web_layers_arrow_opens_the_pane() {
     let id = crate::filedialog::purpose_id(&purpose).unwrap();
     assert_eq!(purpose, crate::filedialog::save_purpose(id, &file), "a save prompt for the layer's file");
     assert_ne!(h.state().ui.right, Some(RightPane::GeoLens), "the main part doesn't open the pane");
+    h.state_mut().dialogs.open = None;
+    h.run_steps(2);
 
     click(&mut h, "Web Layer options");
     click(&mut h, "To GeoLens…");
