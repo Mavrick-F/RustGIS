@@ -100,8 +100,14 @@ pub struct WorkspaceState {
 /// Runs a profile from the Profile pane (#4740). On the desktop, over a raster read in place from a
 /// file, the part of the file under the line is read on a thread of its own first, with the reads'
 /// progress and Cancel, and the profile shown as it lands ([`profile_ran`]); any other runs here at
-/// once. Each is numbered, so an older one landing late doesn't replace a newer one.
+/// once. Each is numbered, so an older one landing late doesn't replace a newer one. None runs on a
+/// name two layers share, which would be read as the first of them (#6402).
 fn run_profile(app: &mut RustGisApp, command: &'static str, p: Value) {
+    if let Err(e) = crate::analysispane::check_named_layers(app.session.map(), &p) {
+        app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
+        (app.ws.profile, app.ws.message) = (None, Some((e, true)));
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if rustgis_engine::cmd::workspace::profile_reads_ahead(&app.session, command, &p) {
         let _ = start_profile_read(app, command, p);
@@ -598,7 +604,10 @@ fn profile_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some(pts) = done(app, "p_create", 2)
         && ui.button(tl!("Finish Profile")).clicked()
     {
-        app.workflow.pick = None;
+        // The points stay for another try where the layer's name is refused.
+        if crate::analysispane::check_unique_name(app.session.map(), &layer).is_ok() {
+            app.workflow.pick = None;
+        }
         run_profile(app, "profile.create", json!({"layer": layer, "points": pts}));
     }
     ui.horizontal(|ui| {
@@ -1038,6 +1047,11 @@ fn summarise(app: &mut RustGisApp, ui: &mut Ui) {
             if !months.is_empty() {
                 p["months"] = Value::Array(months);
             }
+            if let Err(e) = crate::analysispane::check_named_layers(app.session.map(), &p) {
+                app.ws.message = Some((e, true));
+                return;
+            }
+            app.ws.message = None;
             match rustgis_engine::cmd::zarr::reduce_start(&app.session, &p) {
                 Ok(job) => {
                     let id = app.session.download_started();
@@ -1161,6 +1175,10 @@ pub fn time_series(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let picked = app.workflow.pick.as_ref().filter(|p| p.purpose == "ts_point").and_then(|p| p.points.first().copied());
     if let Some(c) = picked {
         app.workflow.pick = None;
+        if let Err(e) = crate::analysispane::check_unique_name(app.session.map(), &app.ws.series_layer) {
+            app.ws.message = Some((e, true));
+            return;
+        }
         // Read on a thread of its own in the desktop app, so a long series doesn't hold the window.
         #[cfg(not(target_arch = "wasm32"))]
         start_series(app, c);
@@ -1465,6 +1483,34 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name two layers share would be read as the first of them, whichever was picked, so the
+    /// Profile pane runs nothing and says so, for the raster and for the lines (#6402).
+    #[test]
+    fn a_profile_runs_nothing_on_a_name_two_layers_share() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let dem = "DEM";
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new(dem, 2, 2, vec![vec![1.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        app.session.map_mut().add_raster(dem, rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        let other = app.session.map().layer_by_name("Cities").unwrap().id;
+        let p = json!({"layer": dem, "points": [[0.1, 0.1], [0.9, 0.9]]});
+        let said = Some((format!("More than one layer is named {dem}: rename one first"), true));
+        run_profile(&mut app, "profile.create", p.clone());
+        assert!(app.ws.profile.is_some(), "{:?}", app.ws.message);
+        app.session.run("layer.rename", &json!({"layer": other, "name": "dem"})).unwrap();
+        let before = app.ws.profile_request;
+        run_profile(&mut app, "profile.create", p);
+        assert!(app.ws.profile.is_none());
+        assert_eq!(app.ws.message, said);
+        assert_ne!(app.ws.profile_request, before, "an older one still read isn't shown in its place");
+        app.session.run("layer.rename", &json!({"layer": other, "name": "Lines"})).unwrap();
+        let third = app.session.map().layers.iter().find(|l| !l.is_raster() && l.id != other).unwrap().id;
+        app.session.run("layer.rename", &json!({"layer": third, "name": "lines"})).unwrap();
+        run_profile(&mut app, "profile.alongLine", json!({"layer": dem, "lines": "lines"}));
+        assert_eq!(app.ws.message, Some(("More than one layer is named lines: rename one first".to_string(), true)));
+    }
 
     /// A profile over a raster read in place (invoked by command ID or from the Profile pane)
     /// reads the file on a thread of its own, then shows it as it lands (#4740): a wall only the

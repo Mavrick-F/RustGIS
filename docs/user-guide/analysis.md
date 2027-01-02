@@ -373,6 +373,10 @@ which searches every tool) or Command Search. Fill in its parameters and click *
 layers or tables are added to the project; selection tools select existing rows and Calculate
 Geometry Attributes updates the input layer. Each run is listed under **Analyze › History**.
 
+A tool finds a layer by its name. When two layers in the map share the name picked, upper and lower
+case aside, **Run** runs nothing and asks you to rename one of them first. The Workflows, Profile
+and Time Series panes do the same.
+
 **Which coordinate system a tool works in.** Most tools work in longitude/latitude, with geodesic
 distances and areas, whatever system their layers are in. Some work in their first input's own
 coordinate system when it is a projected one, such as a UTM zone or a national grid: Summary

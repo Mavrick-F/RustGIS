@@ -756,6 +756,11 @@ pub(crate) fn forget_rows(workflow: &mut Workflow) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_similar(app: &mut RustGisApp) {
+    if let Err(e) = check_unique_name(app.session.map(), &app.workflow.layer) {
+        forget_similar(&mut app.workflow);
+        (app.workflow.result, app.workflow.error) = (None, Some(e));
+        return;
+    }
     app.workflow.similar_next = app.workflow.similar_next.wrapping_add(1);
     let id = app.workflow.similar_next;
     app.workflow.similar_request = Some(SimilarRequest {
@@ -826,6 +831,11 @@ pub(crate) fn forget_simulation(workflow: &mut Workflow) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_route(app: &mut RustGisApp, params: Value) {
+    if let Err(e) = check_named_layers(app.session.map(), &params) {
+        forget_route(&mut app.workflow);
+        (app.workflow.result, app.workflow.error) = (None, Some(e));
+        return;
+    }
     app.workflow.route_next = app.workflow.route_next.wrapping_add(1);
     let id = app.workflow.route_next;
     app.workflow.route_request = Some(RouteRequest {
@@ -1708,9 +1718,31 @@ pub(crate) fn georef_move_mark(app: &mut RustGisApp, row: usize, c: rustgis_engi
 
 /// Refuses a layer whose name another layer in `map` shares (case-insensitively): the engine's
 /// `layer_by_name` lookup matches every layer with ASCII case folding and takes the first hit.
-fn check_unique_name(map: &rustgis_engine::map::Map, name: &str) -> Result<(), String> {
+pub(crate) fn check_unique_name(map: &rustgis_engine::map::Map, name: &str) -> Result<(), String> {
     if map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).count() > 1 {
         return Err(crate::i18n::fmt("More than one layer is named {name}: rename one first", &[("name", name)]));
+    }
+    Ok(())
+}
+
+/// The parameters of this pane's commands, and of the Profile pane's, that name a layer.
+const LAYER_KEYS: [&str; 11] =
+    ["layer", "layers", "lines", "images", "inputs", "raster", "polygons", "polygon", "before", "after", "training"];
+
+/// [`check_unique_name`] for every layer that `p`, a command's parameters, names: the command would
+/// read the first layer with a shared name, whichever of them was picked (#6402). A layer given by
+/// its id, and a polygon given by its corners, have no name to share.
+pub(crate) fn check_named_layers(map: &rustgis_engine::map::Map, p: &Value) -> Result<(), String> {
+    check_layer_keys(map, p)?;
+    // Suitability names a raster in each of its criteria: the one level the command reads.
+    p["criteria"].as_array().into_iter().flatten().try_for_each(|c| check_layer_keys(map, c))
+}
+
+/// [`check_named_layers`] for the keys of one object, not for the criteria in it.
+fn check_layer_keys(map: &rustgis_engine::map::Map, p: &Value) -> Result<(), String> {
+    for named in LAYER_KEYS.iter().filter_map(|key| p.get(*key)) {
+        let names = named.as_array().map_or(std::slice::from_ref(named), Vec::as_slice);
+        names.iter().filter_map(Value::as_str).try_for_each(|name| check_unique_name(map, name))?;
     }
     Ok(())
 }
@@ -3089,6 +3121,7 @@ fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[Strin
 /// Asks where a desktop conversion goes before starting its export worker; where the app
 /// downloads, the command's file is offered instead.
 fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
+    check_unique_name(app.session.map(), &app.workflow.layer)?;
     let format = app.workflow.format.clone();
     let layer = app.workflow.layer.clone();
     let ext = if format == "wkt" { "csv".to_string() } else { format.clone() };
@@ -3139,7 +3172,22 @@ fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
 /// ([`background`]), Line Of Sight over a raster read in place once its file is read on one
 /// (#4597), Simulation once its points are made on one (#5622), a profile or an exploration once the
 /// layer's rows are read on one (#5768), the rest here.
+///
+/// Nothing runs on a name two layers share ([`check_named_layers`]). An older profile, exploration,
+/// measurement, simulation or Line Of Sight still under way isn't shown over that refusal; an older
+/// background job is, as it lands.
 fn run(app: &mut RustGisApp, id: &str, p: Value) {
+    if let Err(e) = check_named_layers(app.session.map(), &p) {
+        match id {
+            "data.profile" | "data.explore" | "raster.measure" => forget_rows(&mut app.workflow),
+            "analysis.simulate" => forget_simulation(&mut app.workflow),
+            #[cfg(not(target_arch = "wasm32"))]
+            "analysis.lineOfSight" => app.workflow.sight_request = app.workflow.sight_request.wrapping_add(1),
+            _ => {}
+        }
+        (app.workflow.result, app.workflow.error) = (None, Some(e));
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((command, name)) = background(id) {
         start(app, command, name, p);
@@ -3210,6 +3258,10 @@ fn run_simulation(app: &mut RustGisApp) {
 /// failure said in the status bar.
 #[cfg_attr(target_arch = "wasm32", expect(unused_variables, reason = "the browser has no background runs"))]
 pub fn run_elsewhere(app: &mut RustGisApp, section: &str, id: &str, p: Value) {
+    if let Err(e) = check_named_layers(app.session.map(), &p) {
+        app.session.notify(e, true);
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((command, name)) = background(id) {
         // Opened first: opening a section clears its last result and error.
@@ -4934,7 +4986,13 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             heading(ui, "Cut a raster into web map tiles");
             combo(ui, "wf_ho", "Layer", &mut app.workflow.layer, &rasters);
             if ui.button(tl!("Create Hosted Imagery…")).clicked() {
-                let _ = app.run("ui.saveItem", json!({"kind": "hostedImagery", "layer": app.workflow.layer}));
+                match check_unique_name(app.session.map(), &app.workflow.layer) {
+                    Ok(()) => {
+                        app.workflow.error = None;
+                        let _ = app.run("ui.saveItem", json!({"kind": "hostedImagery", "layer": app.workflow.layer}));
+                    }
+                    Err(e) => app.workflow.error = Some(e),
+                }
             }
         }
         "indices" => {
@@ -4986,7 +5044,9 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     }
                 });
 
-                let sel_invalid = effective_selected_only && sel_count == 0;
+                // The count is the first layer's of that name: with two, Clip says to rename one instead.
+                let named = check_unique_name(app.session.map(), &app.workflow.layer2).is_ok();
+                let sel_invalid = named && effective_selected_only && sel_count == 0;
                 let can_clip_poly = !app.workflow.layer.is_empty() && !app.workflow.layer2.is_empty() && !sel_invalid;
 
                 if sel_invalid {
@@ -5031,8 +5091,10 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             pick_button(app, ui, "pixels", 100, "Click the polygon's corners");
             let n = app.workflow.pick.as_ref().filter(|p| p.purpose == "pixels").map_or(0, |p| p.points.len());
             if n >= 3 && ui.button(tl!("Apply")).clicked() {
-                // Text that isn't a number is said before the corners are taken, so they stay for another try.
-                match number_box(&app.workflow.number, tl_raw!("Value")) {
+                // Text that isn't a number, or a layer name that another layer shares, is said before the
+                // corners are taken, so they stay for another try.
+                let named = check_unique_name(app.session.map(), &app.workflow.layer);
+                match named.and_then(|()| number_box(&app.workflow.number, tl_raw!("Value"))) {
                     Ok(_) => {
                         let pts: Vec<[f64; 2]> =
                             app.workflow.pick.take().map(|p| p.points.iter().map(|c| [c.x, c.y]).collect()).unwrap_or_default();
@@ -5075,10 +5137,16 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             if let Some(purpose) = poly
                 && ui.button(tl!("Finish Polygon")).clicked()
             {
-                let pts: Vec<[f64; 2]> =
-                    app.workflow.pick.take().map(|p| p.points.iter().map(|c| [c.x, c.y]).collect()).unwrap_or_default();
-                let kind = if purpose == "m_area" { "area" } else { "volume" };
-                run(app, "raster.measure", json!({"layer": app.workflow.layer, "kind": kind, "points": pts}));
+                // Said before the corners are taken, so they stay for another try.
+                if let Err(e) = check_unique_name(app.session.map(), &app.workflow.layer) {
+                    forget_rows(&mut app.workflow);
+                    (app.workflow.result, app.workflow.error) = (None, Some(e));
+                } else {
+                    let pts: Vec<[f64; 2]> =
+                        app.workflow.pick.take().map(|p| p.points.iter().map(|c| [c.x, c.y]).collect()).unwrap_or_default();
+                    let kind = if purpose == "m_area" { "area" } else { "volume" };
+                    run(app, "raster.measure", json!({"layer": app.workflow.layer, "kind": kind, "points": pts}));
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             if app.workflow.measure_request.1 {
@@ -5173,7 +5241,9 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if ui.button(tl!("Export Mesh (OBJ)…")).clicked() {
                     let name = format!("{}.obj", app.workflow.layer);
                     let params = json!({"layer": app.workflow.layer});
-                    if app.services.download.is_some() {
+                    if let Err(e) = check_named_layers(app.session.map(), &params) {
+                        app.workflow.error = Some(e);
+                    } else if app.services.download.is_some() {
                         app.workflow.error = app.run_offering("imagery.mesh", &name, params, None).err();
                     } else {
                         #[cfg(not(target_arch = "wasm32"))]
@@ -5660,6 +5730,10 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
     }
     if !months.is_empty() {
         p["months"] = Value::Array(months);
+    }
+    if let Err(e) = check_named_layers(app.session.map(), &p) {
+        app.workflow.error = Some(e);
+        return;
     }
     // The web app has no threads: the run is made here, or a STAC collection's read with
     // callbacks, its layers added once it lands (#3883).
@@ -6732,6 +6806,142 @@ mod tests {
             app.session.map_mut().add_raster(name, rustgis_engine::map::RasterLayer::from_path(r, "x.tif"))
         };
         (add("scan A"), add("scan B"))
+    }
+
+    /// Gives layer `id` a new name, as the Layers pane does.
+    fn rename(app: &mut RustGisApp, id: u32, name: &str) {
+        app.session.run("layer.rename", &json!({"layer": id, "name": name})).unwrap();
+    }
+
+    /// The commands find a layer by its name, case aside, so a name two layers share would be read
+    /// as the first of them, whichever was picked: the pane runs nothing and says to rename one
+    /// (#6402).
+    #[test]
+    fn a_workflow_runs_nothing_on_a_name_two_layers_share() {
+        let mut app = RustGisApp::with_sample();
+        let (_, b) = two_rasters(&mut app);
+        let cases = [
+            ("raster.measure", json!({"layer": "scan A", "kind": "distance", "points": [[0.2, 0.2], [0.4, 0.4]]})),
+            ("raster.index", json!({"layer": "scan A", "index": "ndvi"})),
+            ("gp.zonalStats", json!({"raster": "scan A", "polygons": "Countries"})),
+            ("raster.change", json!({"before": "DEM", "after": "scan A"})),
+            ("raster.classifySupervised", json!({"layer": "DEM", "training": "scan A", "classField": "x"})),
+            ("raster.process", json!({"layer": "DEM", "operation": "clip", "polygon": "scan A"})),
+            ("imagery.workspace", json!({"kind": "reality", "images": ["DEM", "scan A"]})),
+            ("analysis.suitability", json!({"criteria": [{"layer": "DEM", "ranges": []}, {"layer": "scan A", "ranges": []}]})),
+        ];
+        let said = "More than one layer is named scan A: rename one first";
+        rename(&mut app, b, "SCAN A");
+        let layers = app.session.map().layers.len();
+        for (id, p) in &cases {
+            (app.workflow.result, app.workflow.error) = (Some(json!(1)), None);
+            run(&mut app, id, p.clone());
+            assert_eq!(app.workflow.error.as_deref(), Some(said), "{id}");
+            assert!(app.workflow.result.is_none(), "{id}: the answer before it isn't this run's");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(app.workflow.job.is_none(), "{id}");
+        }
+        assert_eq!(app.session.map().layers.len(), layers);
+        // From the map's menu, the status bar says it.
+        let mark = app.session.notice_mark();
+        run_elsewhere(&mut app, "visibility", "raster.measure", cases[0].1.clone());
+        let notices: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices, [said]);
+        // A name of its own again: the same command runs, and the other layer was no hindrance.
+        rename(&mut app, b, "scan B");
+        run(&mut app, cases[0].0, cases[0].1.clone());
+        assert_eq!(app.workflow.error, None);
+        assert!(app.workflow.result.is_some());
+    }
+
+    /// An older run still under way isn't shown over the refusal of a later one: its request is no
+    /// longer the one waited for.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_name_two_layers_share_leaves_an_older_run_to_itself() {
+        let mut app = RustGisApp::with_sample();
+        let (_, b) = two_rasters(&mut app);
+        rename(&mut app, b, "scan A");
+        app.workflow.measure_request = (5, true);
+        run(&mut app, "raster.measure", json!({"layer": "scan A"}));
+        assert_eq!(app.workflow.measure_request, (6, false));
+        app.workflow.rows_request = (5, Some("data.profile"));
+        run(&mut app, "data.profile", json!({"layer": "scan A"}));
+        assert_eq!(app.workflow.rows_request, (6, None));
+        app.workflow.simulate_request = (5, true);
+        run(&mut app, "analysis.simulate", json!({"layer": "scan A"}));
+        assert_eq!(app.workflow.simulate_request, (6, false));
+        app.workflow.sight_request = 5;
+        run(&mut app, "analysis.lineOfSight", json!({"layer": "scan A"}));
+        assert_eq!(app.workflow.sight_request, 6);
+    }
+
+    /// The buttons that don't go through [`run`], or take the drawn corners first: each says to
+    /// rename one of the layers, and the corners stay for another try.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_buttons_refuse_a_name_two_layers_share_and_keep_the_corners() {
+        let corners = || [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)].map(|(x, y)| rustgis_engine::geom::Coord { x, y }).to_vec();
+        for (section, purpose, button) in [
+            ("pixels", Some("pixels"), "Apply"),
+            ("mensuration", Some("m_area"), "Finish Polygon"),
+            ("reality", None, "Export Mesh (OBJ)…"),
+            ("trend", None, "Run"),
+            ("hosted", None, "Create Hosted Imagery…"),
+        ] {
+            let mut app = RustGisApp::with_sample();
+            let (_, b) = two_rasters(&mut app);
+            rename(&mut app, b, "scan A");
+            app.run("ui.pane.workflows", json!({"section": section})).unwrap();
+            app.workflow.layer = "scan A".into();
+            app.workflow.pick = purpose.map(|purpose| Pick { purpose, needed: 100, points: corners() });
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label(button).click();
+            h.run();
+            let w = &h.state().workflow;
+            assert_eq!(w.error.as_deref(), Some("More than one layer is named scan A: rename one first"), "{section}");
+            assert_eq!(w.pick.as_ref().map(|p| p.points.len()), purpose.map(|_| 3), "{section}");
+            if section == "hosted" {
+                // The name its own again: the next press leaves no old refusal on screen.
+                rename(h.state_mut(), b, "scan B");
+                h.get_by_label(button).click();
+                h.run();
+                assert_eq!(h.state().workflow.error, None);
+            }
+        }
+    }
+
+    /// As [`a_workflow_runs_nothing_on_a_name_two_layers_share`], for the sections that start their
+    /// command themselves.
+    #[test]
+    fn similar_route_and_convert_run_nothing_on_a_name_two_layers_share() {
+        let mut app = RustGisApp::with_sample();
+        let other = app.session.map().layers.iter().find(|l| l.name != "Cities" && !l.is_raster()).unwrap().id;
+        rename(&mut app, other, "cities");
+        app.workflow.layer = "Cities".into();
+        app.workflow.format = "csv".into();
+        let said = "More than one layer is named Cities: rename one first";
+        start_similar(&mut app);
+        assert_eq!(app.workflow.error.as_deref(), Some(said));
+        assert!(app.workflow.similar_request.is_none());
+        app.workflow.error = None;
+        start_route(&mut app, json!({"layer": "Cities", "from": [0.0, 0.0], "to": [1.0, 1.0]}));
+        assert_eq!(app.workflow.error.as_deref(), Some(said));
+        assert!(app.workflow.route_request.is_none());
+        assert_eq!(convert_layer(&mut app), Err(said.to_string()));
     }
 
     /// The (map, layer) instance pair of layer `id`: what the pane records.

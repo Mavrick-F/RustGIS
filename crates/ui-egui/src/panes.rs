@@ -3718,8 +3718,15 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
 /// as the pane's Run does: on a thread of its own, with progress and Cancel in the pane, on the
 /// desktop. While another tool runs, its form opens with these values instead, to run from there.
 /// A shell's interface ([`RustGisApp::chrome`]) has no Tools pane: it says so, and why a run
-/// couldn't start, in a notice.
+/// couldn't start, in a notice. A name two layers share is refused in a notice too, as by the form.
 pub(crate) fn run_tool_now(app: &mut RustGisApp, tool: &'static str, params: Value, ctx: &egui::Context) {
+    // No table of the form's: `params` are the caller's own.
+    if let Some(spec) = rustgis_engine::analysis::tool(tool)
+        && let Err(e) = check_tool_layers(app.session.map(), spec, &params, &HashMap::new())
+    {
+        app.session.notify(e, true);
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if app.gp.tool_run.is_some() || app.gp.plugin_run.is_some() {
@@ -4800,6 +4807,32 @@ fn tool_form_number(tool: &str, name: &str, text: &str) -> Value {
     }
 }
 
+/// Refuses a tool's parameters that name a layer whose name another one shares: the tool would
+/// read the first of them, whichever was picked (#6402). One of `tables` goes by its id, and a file
+/// by its path, so neither is refused.
+fn check_tool_layers(
+    map: &rustgis_engine::map::Map,
+    spec: &rustgis_engine::analysis::ToolSpec,
+    params: &Value,
+    tables: &HashMap<&'static str, u32>,
+) -> Result<(), String> {
+    for p in spec.params.iter().filter(|p| !tables.contains_key(p.name)) {
+        let Some(given) = params.get(p.name) else { continue };
+        let names = match p.kind {
+            ParamKind::RasterLayers | ParamKind::VectorLayers => rustgis_engine::analysis::layer_list(given).unwrap_or_default(),
+            ParamKind::Layer
+            | ParamKind::PolygonLayer
+            | ParamKind::PointLayer
+            | ParamKind::LineLayer
+            | ParamKind::RasterLayer
+            | ParamKind::VectorLayer => given.as_str().into_iter().collect(),
+            _ => continue,
+        };
+        names.into_iter().try_for_each(|name| crate::analysispane::check_unique_name(map, name))?;
+    }
+    Ok(())
+}
+
 /// Builds the form's parameters and starts the tool run.
 fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
@@ -4850,6 +4883,10 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
         }
     }
     let params = Value::Object(params);
+    if let Err(e) = check_tool_layers(app.session.map(), spec, &params, &app.gp.tables) {
+        app.gp.last = Some((false, vec![e]));
+        return;
+    }
     #[cfg(target_arch = "wasm32")]
     if builtin
         && rustgis_engine::cmd::gp::worker::supports(spec.id)
@@ -13277,6 +13314,55 @@ pub(crate) mod tests {
         let meaning = rustgis_engine::data::error::ErrorCode::FileNotFound.spec().meaning;
         assert_eq!(tip_cause(ambiguous), format!("/tmp/i: i/o: terrain.tif: {meaning}"));
         assert_eq!(tip_cause("GeoTIFF: format error"), "GeoTIFF: format error");
+    }
+
+    /// The tools find an input layer by its name, case aside: a name two layers share would be read
+    /// as the first of them, whichever was picked, so the form runs nothing and says so (#6402).
+    #[test]
+    fn a_tool_form_runs_nothing_on_a_name_two_layers_share() {
+        let spec = |id: &str| rustgis_engine::analysis::tool(id).unwrap();
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        let other = app.session.map().layers.iter().find(|l| l.name != "Cities" && !l.is_raster()).map(|l| (l.id, l.name.clone()));
+        let (other, name) = other.unwrap();
+        app.session.run("layer.rename", &json!({"layer": other, "name": "cities"})).unwrap();
+        let layers = app.session.map().layers.len();
+        for (tool, input, value) in [("buffer", "input", "Cities"), ("merge", "inputs", "Cities;cities")] {
+            let _ = app.run("ui.gp.open", json!({"tool": tool}));
+            app.gp.values.insert(input, value.into());
+            app.gp.values.insert("distance", "10".into());
+            app.gp.last = None;
+            launch_tool_form(&mut app, spec(tool), &ctx);
+            let said = vec!["More than one layer is named Cities: rename one first".to_string()];
+            assert_eq!(app.gp.last, Some((false, said)), "{tool}");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(app.gp.tool_run.is_none(), "{tool}");
+        }
+        assert_eq!(app.session.map().layers.len(), layers);
+        // So does a run from outside the form (Check again), whatever table the form holds.
+        app.gp.last = None;
+        app.gp.tables.insert("input", 3);
+        let mark = app.session.notice_mark();
+        run_tool_now(&mut app, "checkGeometry", json!({"input": "Cities", "selectedOnly": false}), &ctx);
+        app.gp.tables.clear();
+        let notices: Vec<_> = app.session.notices_since(mark).iter().map(|n| (n.text.clone(), n.error)).collect();
+        assert_eq!(notices, [("More than one layer is named Cities: rename one first".to_string(), true)]);
+        assert_eq!(app.gp.last, None);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(app.gp.tool_run.is_none());
+        // A table goes by its id, as text for a plugin's tool: layers named as that number don't refuse it.
+        let map = app.session.map();
+        let (params, tables) = (json!({"input": "Cities"}), HashMap::from([("input", 3)]));
+        assert!(check_tool_layers(map, spec("buffer"), &params, &HashMap::new()).is_err());
+        assert_eq!(check_tool_layers(map, spec("buffer"), &params, &tables), Ok(()));
+        // With a name of its own again the tool starts.
+        app.session.run("layer.rename", &json!({"layer": other, "name": name})).unwrap();
+        let _ = app.run("ui.gp.open", json!({"tool": "buffer"}));
+        app.gp.values.insert("input", "Cities".into());
+        app.gp.values.insert("distance", "10".into());
+        launch_tool_form(&mut app, spec("buffer"), &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(app.gp.tool_run.is_some(), "{:?}", app.gp.last);
     }
 
     /// A background tool that fails once another tool's form is open is said once: `gp.finish`
