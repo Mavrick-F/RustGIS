@@ -2672,8 +2672,11 @@ on the primary raster (`layer`), whose grid sets the output grid:
   `nearest`, `bilinear`, `cubic`, `average`, or `mode`), with one
   [`approximated.resampled`](loss-codes.md#approximated.resampled) notice naming each resampled
   layer (for example, `"cover resampled onto dem's grid, nearest"`). Cells outside a resampled
-  layer are NoData. Resampled bands and the output must fit within this computer's `rasterSamples`
-  memory budget, and a `layer` too large to read whole at its full size is refused: clip it first.
+  layer are NoData. When an input is a linked local tiled GeoTIFF held at an overview, Band Math
+  reads blocks at full resolution and resamples the windows it needs. Small results stay in
+  memory. Large results go to a linked tiled GeoTIFF with overviews in the project's results
+  folder. If an input held at an overview is striped or remote, or the needed windows exceed
+  the memory budget, clip the input to a smaller extent first.
 
 **Function Chains** (`raster.functionChain`) run 1 to 20 raster function steps in order. By default,
 step 1 reads `layer` and each later step reads the previous step's output. Each step also accepts
@@ -3177,9 +3180,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   Each output cell is taken back through the fit, after reprojection, to the image and sampled there
   with `nearest`, `bilinear` (the default) or `cubic`; cells that fall outside the image are no
   data, or see-through for a colour image, which gains an alpha band for it (a grey byte image
-  becomes grey with alpha, and the added band uses 0–255). An image warped into a geographic
-  `crs` gets square cells in degrees, and one that would span more than 180° of longitude is
-  refused: give a projected `crs`. The cell is about the source pixel's size on the ground unless
+  becomes grey with alpha). The added band is opaque at the largest value of a whole-number pixel
+  type, 255 for bytes, and at 1 in a floating-point one. An image warped into a geographic `crs`
+  gets square cells in degrees, and one that would span more than 180° of longitude is refused:
+  give a projected `crs`. The cell is about the source pixel's size on the ground unless
   `cellSize` (output units) says otherwise. Without `cellSize`, a warped picture past this computer's
   limit for one raster is made with wider cells, and says so (`approximated.warp-grid`); with one, it
   is refused. The limit follows the free memory, counting a warp still under way, so a second warp may

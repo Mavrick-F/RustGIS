@@ -25,7 +25,7 @@ use postgres_fixture::HeldPostgres;
 #[path = "../tests/common/georeference_fixture.rs"]
 mod georeference_fixture;
 #[path = "../tests/common/temp_dir.rs"]
-mod temp_dir;
+pub(crate) mod temp_dir;
 use georeference_fixture::{points_of, scan_layer};
 use temp_dir::temp_path;
 
