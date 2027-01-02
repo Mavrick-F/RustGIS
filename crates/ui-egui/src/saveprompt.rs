@@ -1,6 +1,7 @@
 //! Asks to save unsaved changes before the interface discards them (#906): quitting, closing the
 //! window, or replacing the project (New, Open, the World Atlas sample, a template, a project
-//! file dropped on the window). Save, Don't Save or Cancel.
+//! file dropped on the window). Save, Don't Save or Cancel. A model changed in Model Designer and not
+//! saved to the project is asked about with it (#6577): Save puts it in the project first.
 //!
 //! Commands never ask: `project.new` and the rest run as before for the CLI, scripts, the AI
 //! Assistant and attached agents. What the user does in the interface goes through
@@ -100,7 +101,7 @@ fn document(app: &RustGisApp) -> Option<(String, bool)> {
 /// Whether running command `id` from the interface asks first: it replaces the project, which
 /// has unsaved changes, in the desktop app or in a shell that can confirm a save.
 pub(crate) fn asks(app: &RustGisApp, id: &str) -> bool {
-    replaces(id) && app.session.dirty() && can_ask(app)
+    replaces(id) && app.has_unsaved_changes() && can_ask(app)
 }
 
 /// Whether this shell asks before unsaved changes are discarded: the desktop app, or a phone
@@ -209,7 +210,7 @@ impl RustGisApp {
         if self.session.mark_snapshot_saved(saved.snapshot)
             && let Some(what) = saved.after
         {
-            if self.session.dirty() {
+            if self.has_unsaved_changes() {
                 ask(self, what);
                 self.save_prompt.changed = true;
             } else {
@@ -220,6 +221,12 @@ impl RustGisApp {
 }
 
 impl RustGisApp {
+    /// Whether ending the app or replacing the project would lose changes: the project's, or those of
+    /// a model in Model Designer, which the project holds only once the model is saved.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.session.dirty() || crate::modeldesigner::unsaved(self)
+    }
+
     /// A picked project's copy at `path` came from `document`, which the phone may write back to:
     /// Save writes there while that copy is the open project.
     pub fn picked_document(&mut self, path: std::path::PathBuf, document: String) {
@@ -240,9 +247,9 @@ impl RustGisApp {
     }
 }
 
-/// Whether the project has unsaved changes in a shell that asks about them (the desktop app).
+/// Whether there are unsaved changes in a shell that asks about them as it closes (the desktop app).
 fn unsaved_here(app: &RustGisApp) -> bool {
-    app.session.dirty() && app.opens_files()
+    app.has_unsaved_changes() && app.opens_files()
 }
 
 /// Shows the dialog for `what`, about the project as it is now. One already showing keeps its
@@ -281,7 +288,7 @@ pub(crate) fn saved_off_frame(app: &mut RustGisApp, saved: bool) {
     crate::graphicformat::commit_drafts(app);
     // A read or table edit still to land would change the project after the file was written:
     // the dialog asks again rather than going on without it.
-    if app.session.dirty() || crate::readjob::under_way(app).is_some() {
+    if app.has_unsaved_changes() || crate::readjob::under_way(app).is_some() {
         ask(app, what);
         app.save_prompt.changed = true;
     } else {
@@ -312,7 +319,7 @@ pub(crate) fn save_as_ended(app: &mut RustGisApp) {
     app.save_prompt.close_after_save_as = false;
     if saving(app) {
         app.save_prompt.after_save = Some(Discard::Quit);
-    } else if app.session.dirty() {
+    } else if app.has_unsaved_changes() {
         ask(app, Discard::Quit);
     } else {
         proceed(app, Discard::Quit);
@@ -321,9 +328,10 @@ pub(crate) fn save_as_ended(app: &mut RustGisApp) {
 
 /// Whether the app ends with unsaved changes the user hasn't agreed to lose: the project has
 /// some, this shell asks, and the dialog wasn't answered with Don't Save (or Save, which leaves
-/// none). Only an end that skipped the close request gets here: macOS's Quit.
+/// none). Only an end that skipped the close request gets here: macOS's Quit. A model's changes don't
+/// count: the recovery copy this decides on holds the project alone.
 pub(crate) fn unanswered(app: &RustGisApp) -> bool {
-    unsaved_here(app) && !app.save_prompt.closing
+    app.session.dirty() && app.opens_files() && !app.save_prompt.closing
 }
 
 /// Each frame, before anything draws: a request to close the window (its close button, the
@@ -375,6 +383,7 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let name = &app.session.project.name;
     let name = if name.trim().is_empty() { tl_raw!("Untitled").to_string() } else { name.clone() };
+    let model = crate::modeldesigner::unsaved(app).then(|| crate::modeldesigner::shown_name(app));
     let mut answer = None;
     let frame = egui::Frame::popup(&ctx.global_style());
     let width = crate::widgets::dialog_width(ctx, 380.0, frame);
@@ -382,6 +391,13 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         ui.set_width(width);
         ui.label(egui::RichText::new(crate::i18n::fmt("Save changes to {name}?", &[("name", &name)])).font(semibold(15.0)));
         ui.add_space(4.0);
+        if let Some(model) = &model {
+            ui.label(crate::i18n::fmt(
+                "The model {model} has changes in Model Designer that aren't in the project yet. Save adds them to it.",
+                &[("model", model)],
+            ));
+            ui.add_space(4.0);
+        }
         ui.label(tl!("Your changes will be lost if you don't save them."));
         if app.save_prompt.changed {
             ui.add_space(4.0);
@@ -415,6 +431,9 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     app.save_prompt.asking = None;
     // The shell closes the window, or the replaced project draws, on the next frame.
     ctx.request_repaint();
+    // A model that can't be saved is left on its canvas, in view, and nothing goes on without it.
+    let saved = !matches!(answer, Answer::Save) || crate::modeldesigner::save_unsaved(app);
+    let answer = if saved { answer } else { Answer::Cancel };
     match answer {
         Answer::Save => save_then(app, what),
         Answer::DontSave => proceed(app, what),
@@ -471,7 +490,7 @@ fn save_then(app: &mut RustGisApp, what: Discard) {
         pending.after = Some(what);
     } else if saving(app) {
         app.save_prompt.after_save = Some(what);
-    } else if !app.session.dirty() {
+    } else if !app.has_unsaved_changes() {
         proceed(app, what);
     }
 }
@@ -687,6 +706,183 @@ mod tests {
         assert!(h.state().quit_requested && !asking(&h));
         close_window(&mut h);
         assert!(!close_cancelled(&h), "the window closes");
+    }
+
+    /// Opens Model Designer and adds an input to the canvas with its palette, unsaved.
+    fn change_model(h: &mut Harness) {
+        h.state_mut().run("ui.modelDesigner", Value::Null).unwrap();
+        frames(h, 3);
+        h.get_by_role_and_label(Role::Button, "+ Input").click();
+        frames(h, 3);
+        assert!(h.state().mb.dirty() && !h.state().mb.graph.nodes.is_empty());
+    }
+
+    /// A model changed in Model Designer is asked about as the window closes, with the project
+    /// itself saved (#6577), also with the map in view: Cancel keeps the canvas, Don't Save closes
+    /// without it, and Save puts it in the project and writes the project before the window closes.
+    #[test]
+    fn closing_asks_about_a_changed_model_in_a_saved_project() {
+        let dir = folder("model");
+        let file = dir.join("atlas.rgis");
+        let mut h = launch();
+        frames(&mut h, 2);
+        h.state_mut().run("project.saveAs", json!({"path": file})).unwrap();
+        // Model Designer open with nothing changed: the window closes without a word.
+        h.state_mut().run("ui.modelDesigner", Value::Null).unwrap();
+        frames(&mut h, 2);
+        close_window(&mut h);
+        assert!(!close_cancelled(&h) && !asking(&h));
+        change_model(&mut h);
+        assert!(!h.state().session.dirty() && h.state().has_unsaved_changes());
+        for in_view in [true, false] {
+            h.state_mut().mb.active = in_view;
+            frames(&mut h, 2);
+            close_window(&mut h);
+            assert!(close_cancelled(&h), "the close waits, in view: {in_view}");
+            frames(&mut h, 2);
+            assert!(asking(&h) && h.query_by_label_contains("The model Model").is_some());
+            click(&mut h, "Cancel");
+            assert!(!asking(&h) && !h.state().quit_requested && h.state().mb.dirty(), "Cancel keeps the canvas");
+        }
+        close_window(&mut h);
+        frames(&mut h, 2);
+        click(&mut h, "Don't Save");
+        assert!(h.state().quit_requested && h.state().session.project.models.is_empty());
+        close_window(&mut h);
+        assert!(!close_cancelled(&h), "the window closes");
+
+        h.state_mut().save_prompt.closing = false;
+        h.state_mut().quit_requested = false;
+        close_window(&mut h);
+        frames(&mut h, 2);
+        click(&mut h, "Save");
+        land_save(&mut h);
+        frames(&mut h, 2);
+        assert!(h.state().quit_requested && !h.state().has_unsaved_changes() && !asking(&h));
+        let saved = rustgis_engine::project::Project::load(&file).unwrap();
+        assert_eq!(saved.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Model"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening another project asks about a changed model too. A model that can't be saved, here for
+    /// its name, keeps the project and the canvas and comes into view, so it can be put right.
+    #[test]
+    fn replacing_the_project_asks_about_a_changed_model() {
+        let dir = folder("model-replaced");
+        let mut h = launch();
+        frames(&mut h, 2);
+        for name in ["Flow", "Taken"] {
+            h.state_mut().run("model.new", json!({"name": name, "graph": {"nodes": [], "edges": []}})).unwrap();
+        }
+        h.state_mut().run("ui.modelDesigner", json!({"name": "Flow"})).unwrap();
+        change_model(&mut h);
+        h.state_mut().mb.name = "Taken".into();
+        let graph = h.state().mb.graph.clone();
+        h.state_mut().run("project.saveAs", json!({"path": dir.join("atlas.rgis")})).unwrap();
+        h.state_mut().mb.active = false;
+        // Asked from the Project tab, which covers the window until the answer.
+        h.state_mut().ui.backstage = true;
+        h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+        frames(&mut h, 2);
+        assert!(asking(&h) && h.query_by_role_and_label(Role::Button, "+ Input").is_none());
+        let mark = h.state().session.notice_mark();
+        // A close that waits for a save under way is given up with it, as Cancel does.
+        h.state_mut().save_prompt.after_save = Some(Discard::Quit);
+        click(&mut h, "Save");
+        assert_eq!(h.state().save_prompt.after_save, None);
+        assert!(h.query_by_role_and_label(Role::Button, "+ Input").is_some(), "Model Designer is what shows");
+        assert!(!asking(&h) && h.state().mb.shown() && h.state().mb.dirty() && h.state().mb.graph == graph);
+        assert_eq!(h.state().session.project.name, "atlas");
+        assert!(h.state().session.notices_since(mark).iter().any(|n| n.error && n.text.contains("already exists")), "said why");
+        // So does a new model named as another, which Save would put in its place; with no name it is
+        // asked about by the one it gets.
+        h.state_mut().mb.saved_as = None;
+        let stored = h.state().session.project.models.clone();
+        for (typed, shown) in [("taken", "The model taken"), ("", "The model Model")] {
+            h.state_mut().mb.name = typed.into();
+            h.state_mut().mb.active = false;
+            h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+            frames(&mut h, 2);
+            assert!(h.query_by_label_contains(shown).is_some(), "{shown}");
+            if typed.is_empty() {
+                click(&mut h, "Cancel");
+                continue;
+            }
+            let mark = h.state().session.notice_mark();
+            click(&mut h, "Save");
+            assert!(h.state().mb.shown() && h.state().mb.graph == graph && h.state().session.project.name == "atlas");
+            assert!(h.state().session.project.models == stored, "the model of that name is as it was");
+            assert!(h.state().session.notices_since(mark).iter().any(|n| n.error && n.text.contains("already has a model")), "said why");
+        }
+        h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+        frames(&mut h, 2);
+        click(&mut h, "Don't Save");
+        assert_ne!(h.state().session.project.name, "atlas");
+        assert!(!h.state().mb.open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Undoing a model's save in the project leaves the canvas as it is, so closing asks about it again,
+    /// and Save puts it back. Redo and a later save of it elsewhere leave nothing to ask about.
+    #[test]
+    fn closing_asks_about_a_model_whose_save_was_undone() {
+        let dir = folder("model-undone");
+        let file = dir.join("atlas.rgis");
+        let mut h = launch();
+        frames(&mut h, 2);
+        h.state_mut().run("project.saveAs", json!({"path": file})).unwrap();
+        // The first save of a model, which Undo removes, then one over a model the project had.
+        for kept in [0, 1] {
+            change_model(&mut h);
+            assert!(crate::modeldesigner::save_unsaved(h.state_mut()));
+            frames(&mut h, 2);
+            assert!(!crate::modeldesigner::unsaved(h.state()));
+            let graph = h.state().mb.graph.clone();
+            h.state_mut().run("edit.undo", Value::Null).unwrap();
+            frames(&mut h, 2);
+            assert_eq!(h.state().session.project.models.len(), kept);
+            assert!(!h.state().session.dirty() && h.state().mb.graph == graph && h.state().has_unsaved_changes());
+            h.state_mut().run("edit.redo", Value::Null).unwrap();
+            assert!(!crate::modeldesigner::unsaved(h.state()), "the project holds it again");
+            h.state_mut().run("edit.undo", Value::Null).unwrap();
+            // Model Designer has a Save of its own.
+            h.state_mut().mb.active = false;
+            close_window(&mut h);
+            assert!(close_cancelled(&h));
+            frames(&mut h, 2);
+            assert!(asking(&h) && h.query_by_label_contains("The model Model").is_some());
+            click(&mut h, "Save");
+            land_save(&mut h);
+            frames(&mut h, 2);
+            assert!(h.state().quit_requested && !h.state().has_unsaved_changes());
+            let saved = rustgis_engine::project::Project::load(&file).unwrap();
+            assert!(saved.models.len() == 1 && saved.models[0].graph.as_ref() == Some(&graph));
+            h.state_mut().save_prompt.closing = false;
+            h.state_mut().quit_requested = false;
+        }
+        // A later save made elsewhere isn't a change of the canvas.
+        h.state_mut().run("model.save", json!({"name": "Model", "graph": {"nodes": [], "edges": []}})).unwrap();
+        assert!(!crate::modeldesigner::unsaved(h.state()));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A close that waits for a save under way asks about a model changed meanwhile.
+    #[test]
+    fn closing_during_a_save_asks_about_a_changed_model() {
+        let dir = folder("model-during-save");
+        let mut h = launch();
+        frames(&mut h, 2);
+        h.state_mut().reads_off_frame = true;
+        edit(&mut h, "Edited");
+        change_model(&mut h);
+        h.state_mut().run("project.saveAs", json!({"path": dir.join("atlas.rgis")})).unwrap();
+        h.state_mut().save_prompt.after_save = Some(Discard::Quit);
+        land_save(&mut h);
+        frames(&mut h, 2);
+        assert!(!h.state().session.dirty() && asking(&h) && !h.state().quit_requested);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Save on a project never saved asks where to write it: cancelling that keeps the project

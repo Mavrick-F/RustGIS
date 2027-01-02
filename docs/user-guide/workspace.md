@@ -60,21 +60,29 @@ refused, naming what it needs, rather than opened without it; one of a newer for
 you to update RustGIS.
 
 A `•` after the project's name in the title bar means it has unsaved changes. Undoing or redoing
-back to the state you last saved clears it. Before the desktop app discards unsaved changes, it
-asks **Save changes to…?** That happens when you quit or close the window, and when New, Open, the
-World Atlas sample, a template or a project dropped on the window would replace the project:
+back to the state you last saved clears it. It doesn't show for a model changed in Model Designer,
+which has a mark of its own there until it is saved to the project. Before the desktop app
+discards unsaved changes, it asks **Save changes to…?** That happens when you quit or close the
+window, and when New, Open, the World Atlas sample, a template or a project dropped on the window
+would replace the project:
 
 - **Save** saves first and then goes on. A project that was never saved asks where to write it.
   If you cancel that, or the save fails, nothing is discarded.
 - **Don't Save** goes on without saving.
 - **Cancel** (or Escape) goes back to the project.
 
+A model changed in [Model Designer](analysis.md#model-designer) and not saved to the project is asked
+about too, even when the project has no other changes: **Save** adds the model to the project, then
+saves the project. A model that can't be saved comes into view and nothing is discarded. Undoing the
+model's save in the project leaves it on the canvas, unsaved again.
+
 Commands don't ask: `project.new`, `project.open` and the rest replace the project as they always
 have when a script, a task, the AI Assistant, the command line or an attached agent runs them.
 The browser app doesn't ask yet; it warns before you leave a page with unsaved changes. On macOS,
 **Quit RustGIS** (⌘Q) and the Dock's **Quit** don't ask yet either. With autosave on (the
 default), RustGIS keeps your changes as a [recovery copy](#autosave-and-recovery) and offers them
-back the next time it starts; with autosave off, they are lost, so save before you quit.
+back the next time it starts; with autosave off, they are lost, so save before you quit. A recovery
+copy doesn't hold a model's unsaved changes.
 
 Saving removes recognized credentials from supported layer and video addresses and from
 recognized task, model, notebook and history parameters. Notices count detected removals and

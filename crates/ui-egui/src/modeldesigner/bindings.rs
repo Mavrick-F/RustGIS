@@ -92,6 +92,8 @@ pub(super) struct Bindings {
     /// Revisions opened or saved here can be restored by project
     /// Undo. Only those with unchanged inputs can confirm a layer rename.
     saved_revisions: HashMap<u64, InputRevision>,
+    /// The saved revision the canvas was last opened from or saved as.
+    canvas_revision: u64,
     /// Live names by layer identity at the previous refresh.
     layer_names: HashMap<u64, String>,
     /// Missing inputs still referenced by the canvas or its history. None means
@@ -110,6 +112,7 @@ impl Bindings {
     pub(super) fn opened(&mut self, revision: u64, model: &rustgis_engine::project::Model) {
         let inputs = if model.graph.is_some() { InputRevision::Current } else { InputRevision::OpenedSteps };
         self.saved_revisions.insert(revision, inputs);
+        self.canvas_revision = revision;
     }
 
     pub(super) fn saved(&mut self, session: &Session, saved: &str, previous: Option<&str>, baseline: &ModelGraph, graph: &ModelGraph) {
@@ -143,7 +146,16 @@ impl Bindings {
             }
             *revisions = retained;
         }
-        revisions.insert(session.project.model_revision(saved), InputRevision::Current);
+        self.canvas_revision = session.project.model_revision(saved);
+        revisions.insert(self.canvas_revision, InputRevision::Current);
+    }
+
+    /// Whether the project no longer holds the model the canvas was opened from or saved as: removed,
+    /// or put back by project Undo to an earlier save with another graph. Revisions only grow, so a
+    /// later save made elsewhere isn't taken for an undone one.
+    pub(super) fn taken_back(&self, session: &Session, saved: &str, canvas: &ModelGraph) -> bool {
+        let Some(model) = session.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(saved)) else { return true };
+        session.project.model_revision(saved) < self.canvas_revision && !saved_graph(session, model).is_ok_and(|graph| *graph == *canvas)
     }
 
     pub(super) fn check_save(&self, session: &Session, saved: Option<&str>, canvas: &ModelGraph) -> Result<(), String> {
