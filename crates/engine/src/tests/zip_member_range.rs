@@ -387,14 +387,15 @@ fn a_whole_download_after_a_ranged_one_says_nothing_left_out() {
     let id = s.download_started();
     assert!(s.download_landed(id, whole));
     s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": "Escolas"})).unwrap();
-    // The whole archive's own read says what it doesn't add, and nothing more.
-    let losses: Vec<_> = s
-        .notices_since(mark)
-        .iter()
-        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature))
-        .map(|n| n.text.clone())
-        .collect();
-    assert_eq!(losses, ["t.zip: 1 GeoTIFF member not added (d/m.tif): name one with \"layer\", such as d/m.tif"]);
+    // The whole archive's own read says what it doesn't add (as a plain notice since Escolas was
+    // picked and found, #6561), and nothing from the earlier ranged download.
+    let notices = s.notices_since(mark);
+    assert!(
+        notices.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedFeature)),
+        "unwanted zip members should not emit DroppedFeature when the picked layer was found: {notices:?}"
+    );
+    let said: Vec<_> = notices.iter().filter(|n| n.text.starts_with("t.zip: ")).map(|n| n.text.clone()).collect();
+    assert_eq!(said, ["t.zip: 1 GeoTIFF member not added (d/m.tif): name one with \"layer\", such as d/m.tif"]);
 }
 
 /// A table of one row whose `nome` is `nome`, stored, beside a large file: the same length and

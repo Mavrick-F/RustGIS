@@ -17158,16 +17158,16 @@ fn a_gtfs_zip_with_an_oversized_table_opens_the_other_tables_with_a_loss_notice(
         s.notices_since(mark)
     );
 
-    // 3. layer.addData picking a single layer still forwards the archive-wide notice.
+    // 3. layer.addData picking a single layer still forwards the archive-wide notice, as a plain
+    // notice without DroppedOverLimit since the picked layer was read whole (#6561).
     let mut s = new_session(Project::default());
     let mark = s.notice_mark();
     s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "stops"})).unwrap();
     assert_eq!(s.map().layers.len(), 1);
     assert!(
-        s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedOverLimit)
-            && n.text.contains("stop_times.txt")
-            && n.text.contains("1033 MiB")
-            && n.text.contains("1024 MiB")),
+        s.notices_since(mark)
+            .iter()
+            .any(|n| n.loss().is_none() && n.text.contains("stop_times.txt") && n.text.contains("1033 MiB") && n.text.contains("1024 MiB")),
         "{:?}",
         s.notices_since(mark)
     );
