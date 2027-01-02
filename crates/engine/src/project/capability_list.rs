@@ -1385,6 +1385,14 @@ cells, warning only that it ignored the key. A blank `system`, `A5` or none need
 "#,
     ),
     capability(
+        "trace-network-flow",
+        r#"
+A saved Trace Network (`traceNetwork`) with a `flowField` (#4260), in the containers `slope-percent` covers: an
+older reader would trace along the drawing order, possibly the opposite way, warning only that it ignored the key.
+A blank field or a `connected` trace needs nothing.
+"#,
+    ),
+    capability(
         "raster-pmtiles-format",
         r#"
 A saved Raster to PMTiles with a non-default `format`, in the containers `slope-percent` covers: an older

@@ -48,6 +48,7 @@ pub fn expand(t: &str, layout: &Layout, info: &PageInfo, frame: Option<(&Map, ru
             crs: m.projection.label(),
             layers: m.layers.iter().filter(|l| !l.graphics).count(),
             center: m.to_lonlat(cam.center).unwrap_or_default(),
+            time: rustgis_map::graphics::TokenValues::window_labels(m),
             now,
         },
         None => rustgis_map::graphics::TokenValues {
@@ -56,9 +57,16 @@ pub fn expand(t: &str, layout: &Layout, info: &PageInfo, frame: Option<(&Map, ru
             crs: String::new(),
             layers: 0,
             center: Coord::default(),
+            time: None,
             now,
         },
     };
+    if v.time.is_none() {
+        match frame {
+            Some((map, _)) => crate::approximations::missing_time_labels(&t, map.time.is_some()),
+            None => crate::approximations::no_map_time_slider(&t),
+        }
+    }
     rustgis_map::graphics::expand(&t, &v)
 }
 

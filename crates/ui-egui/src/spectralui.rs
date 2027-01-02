@@ -302,6 +302,10 @@ pub fn add_point(app: &mut RustGisApp, layer: &str, at: rustgis_engine::geom::Co
     // A rename since the points were read (with the section not drawn, say, and the point from
     // Identify) is the same raster: its points stay.
     follow_rename(app);
+    if let Err(e) = crate::analysispane::check_unique_name(app.session.map(), layer) {
+        app.workflow.spectral.message = Some((e, true));
+        return;
+    }
     let params = json!({"layer": layer, "lon": at.x, "lat": at.y});
     let asynchronous = cfg!(target_arch = "wasm32") || app.reads_off_frame;
     if asynchronous && rustgis_engine::cmd::imagery::spectral_reads_in_place(&app.session, &params) {

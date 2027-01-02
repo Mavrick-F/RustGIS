@@ -533,7 +533,7 @@ impl eframe::App for WebShell {
             embed.exchange(&mut self.app, ctx);
         }
         self.app.logic(ctx);
-        self.dirty.set(self.app.session.dirty());
+        self.dirty.set(self.app.has_unsaved_changes());
         self.follow_keys(ctx);
     }
 

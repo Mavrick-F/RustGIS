@@ -285,8 +285,14 @@ range), and **Full Extent** zooms to them. A layer with [subtypes](editing.md#da
 by them. **Style › Styles** saves symbology as styles to reuse on other layers and in other
 projects.
 
-**Visibility ranges of many layers** are worked out and set by two commands, for scripts and
-agents (no button yet):
+**Visibility ranges of many layers** are set in one table: **Style › Visibility Range › Visibility
+Ranges…** lists every layer of the map with its **Out Beyond** and **In Beyond** scales. Type a scale
+as `1:50,000`, `50000` or `50k`; an empty box is no limit. **Suggest** works out from the features of
+each layer the scale it can be read from, puts it in **Out Beyond** and says why beside it. A layer
+that has a range keeps it unless **Also for layers that have a range** is ticked, and a box you typed
+in stays as it is. Nothing changes on the map until **Apply**, which sets the ticked rows in one Undo
+step; untick a row to leave its layer alone. Closing the window, or going to another map, drops what
+wasn't applied. Scripts and agents have the same two steps as commands:
 
 - `map.suggestScaleRanges` says from which scale each layer (`layers`: one or a list; none for all
   of them) can be read, and why, without changing the project. It measures the features: how far
@@ -306,8 +312,8 @@ agents (no button yet):
   1,000,000 cells, and a very long straight line in 1,000 pieces. The row's `reason` says so in each
   case, with how many places, how much line or how many line segments it is about, of all of them or
   of the sampled ones. It also counts what has no place on the globe, and says when a layer that is
-  `always` has a range it doesn't need, which `map.setScaleRanges` takes off. In the app the work is
-  on a thread of its own, with progress and **Cancel**.
+  `always` has a range it doesn't need, which `map.setScaleRanges` takes off. In the desktop app the
+  work is on a thread of its own, with progress and **Cancel**; in the browser the page waits for it.
 - `map.setScaleRanges` sets the ranges of many layers in one Undo step: `min` is **Out Beyond**,
   `max` is **In Beyond**, `null` takes a limit off, and one left out stays as it is (`layer.scaleRange`
   clears it). When one of them can't be set, none is.
@@ -1916,10 +1922,19 @@ same plane. A picture's rectangle stays a box of longitudes and latitudes, drawn
 is placed: it says "Text", is selected, and opens in the **Format** pane (beside the other
 right-hand panes) with its text selected, so you type over
 it. Shift+Enter starts a new line, and Enter ends the text. Dynamic Text is a menu of values that
-update as the map changes (map name, scale, date, time, coordinate system, number of layers, map
-centre; the date and time are the computer's, in its time zone): pick one, then click the map,
-and the text starts with its token (`{map}`, `{scale}`, `{date}`, `{time}`, `{crs}`, `{layers}`
-or `{center}`); the pane's **Insert Dynamic Text** menu adds more. Picture: drag a
+update as the map changes (map name, scale, the time slider's window, date, time, coordinate
+system, number of layers, map centre; the date and time are the computer's, in its time zone): pick
+one, then click the map, and the text starts with its token (`{map}`, `{scale}`, `{timeStart}`,
+`{timeEnd}`, `{timeExtent}`, `{date}`, `{time}`, `{crs}`, `{layers}` or `{center}`); the pane's
+**Insert Dynamic Text** menu adds more. The time tokens use the slider's format and `[start, end)`
+window, so `{timeEnd}` is exclusive and `{timeExtent}` writes `start – end`. The last step in a list
+of irregular dates ends one millisecond after the last date. Both labels can therefore show the
+same day. A cumulative window writes an ellipsis for its unbounded start.
+`time.set` refuses a date format longer than 64 characters and leaves the slider unchanged.
+If the slider is off or a project already contains a longer format, the tokens stay as written
+and a warning says why.
+`time.export` fills them for each slider frame; `animation.export` and ordinary map
+exports use the map's current slider window. Picture: drag a
 rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
 to Explore after each graphic unless Keep Tool is on. Each graphic keeps its own fill, outline,
 width, text size, bold, italic, alignment and letter spacing in the layer's attributes, so you can

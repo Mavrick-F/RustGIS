@@ -39,6 +39,7 @@ mod field_time_zone;
 mod geojson_crs;
 mod geometry_calculator;
 mod kml_duplicate_data;
+mod layer_new;
 mod link_choice;
 mod map_system_places;
 #[path = "../common/map_system_scan.rs"]
@@ -72,6 +73,7 @@ mod source_details;
 #[path = "../common/symbology_dem.rs"]
 mod symbology_dem;
 mod table_selection;
+mod time_dynamic_text;
 mod unplaced_gp;
 mod unread_settings;
 mod value_edit_copies;

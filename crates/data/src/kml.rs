@@ -22,7 +22,7 @@ pub use stream::{FileRead, Stamp, read_file, read_layers, reads_from_file, with_
 
 /// Most extended-data columns (distinct names) a document gets.
 const MAX_KEYS: usize = 256;
-/// Deepest nesting of folders and multi-geometries followed.
+/// Deepest nesting of multi-geometries decoded recursively.
 const MAX_DEPTH: usize = 64;
 
 /// The elements of a placemark, and of a `gx:Track`, that say something of the place and aren't
@@ -91,13 +91,14 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<Layer>> {
     let doc = crate::xml::parse(text, opts).map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
     let mut r = Reader::new();
     r.collect_styles(doc.root());
-    r.walk(doc.root(), &schema_strings(doc.root()), &mut Vec::new(), 0);
+    r.walk(doc.root(), &schema_strings(doc.root()));
     r.collect_fields(doc.root());
     let links = r.network_links;
+    let models = r.skipped_models;
     crate::progress::check()?;
     let layers = r.layers(&name)?;
-    if layers.is_empty() && links > 0 {
-        return Err(DataError::Format(format!("{file_name}: nothing to draw: {}", links_said(links))));
+    if layers.is_empty() && (links > 0 || models > 0) {
+        return Err(DataError::Format(format!("{file_name}: nothing to draw: {}", nothing_to_draw_said(models, links))));
     }
     Ok(layers)
 }
@@ -140,20 +141,70 @@ fn links_said(count: usize) -> String {
     format!("{count} {what} {verb} read")
 }
 
+/// What is said of skipped placemarks that hold a model RustGIS doesn't read.
+fn models_said(count: usize) -> String {
+    if count == 1 {
+        "1 placemark is a 3D model, which RustGIS doesn't read".into()
+    } else {
+        format!("{count} placemarks are 3D models, which RustGIS doesn't read")
+    }
+}
+
+/// What is said when a KML or KMZ has no placemark geometry RustGIS draws.
+fn nothing_to_draw_said(models: usize, links: usize) -> String {
+    match (models, links) {
+        (0, links) => links_said(links),
+        (models, 0) => models_said(models),
+        (models, links) => format!("{}; {}", models_said(models), links_said(links)),
+    }
+}
+
+/// What is said of skipped placemarks in a file that also has something to draw.
+fn skipped_placemarks_said(name: &str, skipped: usize, models: usize) -> String {
+    if skipped == models {
+        return format!("{name}: {}", models_said(models));
+    }
+    let mut said = format!("{name}: {skipped} placemarks without a geometry RustGIS draws were skipped");
+    if models > 0 {
+        let model_count = if models == 1 { "1 of them is a 3D model".to_string() } else { format!("{models} of them are 3D models") };
+        said.push_str(&format!("; {model_count}, which RustGIS doesn't read"));
+    }
+    said
+}
+
 /// The loss of the links a document with nothing else to read as a layer leaves unread, for a
 /// caller that adds its ground overlays: [`read`] has no layer to say it with.
 pub fn network_links_note(file_name: &str, bytes: &[u8]) -> Option<crate::loss::Note> {
+    overlay_notes(file_name, bytes).into_iter().find(|note| note.loss == Some(crate::loss::LossCode::DroppedElement))
+}
+
+/// Losses to report when only ground overlays can be drawn, with no vector layer to carry them.
+pub fn overlay_notes(file_name: &str, bytes: &[u8]) -> Vec<crate::loss::Note> {
+    let Some(reader) = overlay_reader(file_name, bytes) else { return Vec::new() };
+    let mut notes = Vec::new();
+    if reader.network_links > 0 {
+        notes.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedElement,
+            format!("{file_name}: {}", links_said(reader.network_links)),
+        ));
+    }
+    if reader.skipped_models > 0 {
+        notes.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!("{file_name}: {}", models_said(reader.skipped_models)),
+        ));
+    }
+    notes
+}
+
+fn overlay_reader(file_name: &str, bytes: &[u8]) -> Option<Reader> {
     let text = document(file_name, bytes).ok()?;
     let opts = ParsingOptions { allow_dtd: false, nodes_limit: crate::io::XML_NODES, ..ParsingOptions::default() };
     let doc = crate::xml::parse(std::str::from_utf8(&text).ok()?.trim_start_matches('\u{feff}'), opts).ok()?;
     // Counted by the walk [`read`] makes, so a link it passes over isn't counted here either.
     let mut reader = Reader::new();
-    reader.walk(doc.root(), &schema_strings(doc.root()), &mut Vec::new(), 0);
-    let count = reader.network_links;
-    (count > 0).then(|| {
-        let text = format!("{file_name}: {}", links_said(count));
-        crate::loss::Note::loss(crate::loss::LossCode::DroppedElement, text)
-    })
+    reader.walk(doc.root(), &schema_strings(doc.root()));
+    Some(reader)
 }
 
 /// A ground overlay: a picture laid over a longitude/latitude box.
@@ -289,6 +340,8 @@ struct Reader {
     lost: LossesByLayer<KmlLosses>,
     /// Links to other KML files, which aren't opened.
     network_links: usize,
+    /// Placemark rows skipped whole because they hold an unsupported `<Model>`.
+    skipped_models: usize,
     /// About the bytes it keeps besides its rows, counted as they are added: the styles, the style
     /// maps, the inline styles' descriptions and the extended data keys (each perhaps again among
     /// a kind's string keys). A document read from its file keeps them within the budget with it.
@@ -671,6 +724,8 @@ const BITS: [u8; 3] = [1, 2, 4];
 #[derive(Default)]
 struct KmlLosses {
     skipped: usize,
+    /// Skipped placemarks that hold an unsupported `<Model>`.
+    models: usize,
     duplicate_entries: usize,
     duplicate_placemarks: usize,
     /// Extended data entries past the column cap.
@@ -683,6 +738,7 @@ struct KmlLosses {
 impl Losses for KmlLosses {
     fn add(&mut self, other: &Self) {
         self.skipped += other.skipped;
+        self.models += other.models;
         self.duplicate_entries += other.duplicate_entries;
         self.duplicate_placemarks += other.duplicate_placemarks;
         self.dropped_keys += other.dropped_keys;
@@ -698,6 +754,7 @@ impl Losses for KmlLosses {
 /// The parts of a geometry element: (points, lines, polygons), MultiGeometry flattened.
 #[derive(Default)]
 struct Parts {
+    has_model: bool,
     points: Vec<Coord>,
     lines: Vec<Vec<Coord>>,
     polygons: Vec<Vec<Vec<Coord>>>,
@@ -710,10 +767,31 @@ struct Parts {
     left_out: LeftOut,
 }
 
+/// A model at or below this geometry, following only geometry containers, never metadata.
+/// XML depth has already been checked. No recursive geometry decoding is needed here.
+fn has_model(n: &Node) -> bool {
+    if !matches!(local(n), "MultiGeometry" | "MultiTrack") {
+        return local(n) == "Model";
+    }
+    for (i, part) in n.descendants().enumerate() {
+        if i.is_multiple_of(4096) && crate::progress::check().is_err() {
+            break;
+        }
+        if part.is_element()
+            && local(&part) == "Model"
+            && part.ancestors().skip(1).take_while(|p| *p != *n).all(|p| matches!(local(&p), "MultiGeometry" | "MultiTrack"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Adds a geometry element's parts to `out` (MultiGeometry flattened, to `MAX_DEPTH`), marking
 /// altitudes and counting discarded coordinate tuples, holes and line parts.
 fn geometry(n: &Node, out: &mut Parts, depth: usize, inherited_mode: Option<&str>) {
     if depth > MAX_DEPTH {
+        out.has_model |= has_model(n);
         return;
     }
     let [points, lines, polygons] = &mut out.losses;
@@ -823,6 +901,7 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize, inherited_mode: Option<&str
                 lines.short_lines += 1;
             }
         }
+        "Model" => out.has_model = true,
         "MultiGeometry" => {
             for c in n.children().filter(|c| c.is_element()) {
                 geometry(&c, out, depth + 1, None);
@@ -851,6 +930,7 @@ impl Reader {
             string_keys: Default::default(),
             lost: LossesByLayer::default(),
             network_links: 0,
+            skipped_models: 0,
             held: 0,
         }
     }
@@ -964,29 +1044,37 @@ impl Reader {
         self.styles.contains_key(&id).then_some(id)
     }
 
-    /// Visits nested folders in source order, keeping the path used by each placemark.
-    fn walk(&mut self, n: Node, strings: &HashSet<(&str, &str)>, folders: &mut Vec<String>, depth: usize) {
-        if depth > MAX_DEPTH {
-            return;
-        }
-        for c in n.children().filter(|c| c.is_element()) {
+    /// Visit every folder within the XML depth limit. Keep one iterator per open
+    /// container so a deep path never adds recursive calls to the geometry decoder.
+    fn walk(&mut self, root: Node, strings: &HashSet<(&str, &str)>) {
+        let mut folders = Vec::new();
+        let mut stack = vec![(root.children(), false)];
+        let mut visited = 0usize;
+        while let Some((children, folder)) = stack.last_mut() {
+            let Some(c) = children.find(Node::is_element) else {
+                if *folder {
+                    folders.pop();
+                }
+                stack.pop();
+                continue;
+            };
+            visited += 1;
+            if visited.is_multiple_of(4096) && crate::progress::check().is_err() {
+                break;
+            }
             match local(&c) {
-                "Folder" | "Document" => {
+                "Folder" | "Document" | "kml" => {
                     let named = local(&c) == "Folder";
                     if named {
                         folders.push(child_text(&c, "name").unwrap_or_default());
                     }
-                    self.walk(c, strings, folders, depth + 1);
-                    if named {
-                        folders.pop();
-                    }
+                    stack.push((c.children(), named));
                 }
-                "Placemark" => self.placemark(&c, strings, folders),
+                "Placemark" => self.placemark(&c, strings, &folders),
                 // Pictures, read by `ground_overlays`.
                 "GroundOverlay" => {}
                 // One without an address names no file.
                 "NetworkLink" if names_a_file(&c) => self.network_links += 1,
-                "kml" => self.walk(c, strings, folders, depth + 1),
                 _ => {}
             }
         }
@@ -1105,6 +1193,11 @@ impl Reader {
         if kept == 0 {
             let lost = self.lost.of(parts.meant);
             lost.skipped += 1;
+            if parts.has_model {
+                // The skipped placemark count already includes its model.
+                lost.models += 1;
+                self.skipped_models += 1;
+            }
             lost.dropped_keys += dropped_keys;
             return;
         }
@@ -1114,6 +1207,10 @@ impl Reader {
         // A kept track's details are the lines layer's; the placemark's own, every layer's it is in.
         self.lost.leave_out(BITS[1], |left_out| left_out.merge(&parts.left_out));
         self.lost.leave_out(kept, |left_out| {
+            // A model beside drawable geometry costs a detail, not the whole placemark.
+            if parts.has_model {
+                left_out.add("placemark", "3D model", 1);
+            }
             count_elements(pm, "placemark", |c| PLACEMARK_DETAILS.contains(&local(c)) && holds_something(c), left_out);
         });
         let lost = self.lost.of(kept);
@@ -1198,7 +1295,7 @@ impl Reader {
         if lost.skipped > 0 {
             report.messages.push(crate::loss::Note::loss(
                 crate::loss::LossCode::DroppedFeature,
-                format!("{name}: {} placemarks without a geometry RustGIS draws were skipped", lost.skipped),
+                skipped_placemarks_said(name, lost.skipped, lost.models),
             ));
         }
         if lost.duplicate_entries > 0 {
@@ -1430,6 +1527,59 @@ mod tests {
         .unwrap();
         let said: Vec<_> = layers.iter().flat_map(|l| l.report.messages.iter().map(|m| (m.as_str(), m.loss))).collect();
         assert_eq!(said, [("a: 1 placemarks without a geometry RustGIS draws were skipped", Some(crate::loss::LossCode::DroppedFeature))]);
+    }
+
+    #[test]
+    fn model_only_documents_explain_why_nothing_can_be_drawn() {
+        let one =
+            br#"<kml><Placemark><Model><Location><longitude>1</longitude><latitude>2</latitude></Location></Model></Placemark></kml>"#;
+        let two = br#"<kml><Placemark><Model/></Placemark><Placemark><MultiGeometry><Model/><Model/></MultiGeometry></Placemark></kml>"#;
+        let kmz = crate::zip::write(&[("doc.kml".into(), two.to_vec())]).unwrap();
+        let one_error = read("one.kml", one).err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(one_error, "one.kml: nothing to draw: 1 placemark is a 3D model, which RustGIS doesn't read");
+        let two_error = read("two.kmz", &kmz).err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(two_error, "two.kmz: nothing to draw: 2 placemarks are 3D models, which RustGIS doesn't read");
+    }
+
+    #[test]
+    fn skipped_models_are_counted_once_inside_the_existing_feature_loss() {
+        let xml = r#"<kml><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark>
+<Placemark><Model><Location><longitude>3</longitude><latitude>4</latitude></Location></Model></Placemark>
+<Placemark/></kml>"#;
+        let kmz = crate::zip::write(&[("doc.kml".into(), xml.as_bytes().to_vec())]).unwrap();
+        for (file_name, bytes) in [("mixed.kml", xml.as_bytes()), ("mixed.kmz", kmz.as_slice())] {
+            let layers = read(file_name, bytes).unwrap();
+            assert_eq!(layers.len(), 1, "{file_name}");
+            let report = &layers[0].report;
+            assert_eq!(report.skipped, 2, "{file_name}: the model is already among skipped placemarks");
+            let losses: Vec<_> = report.messages.iter().map(|m| (m.as_str(), m.loss)).collect();
+            assert_eq!(
+                losses,
+                [(
+                    "mixed: 2 placemarks without a geometry RustGIS draws were skipped; 1 of them is a 3D model, which RustGIS doesn't read",
+                    Some(crate::loss::LossCode::DroppedFeature)
+                )],
+                "{file_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn skipped_placemark_without_model_keeps_its_existing_notice() {
+        let xml = b"<kml><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark><Placemark/></kml>";
+        let kmz = crate::zip::write(&[("doc.kml".into(), xml.to_vec())]).unwrap();
+        for (file_name, bytes) in [("control.kml", xml.as_slice()), ("control.kmz", kmz.as_slice())] {
+            let layers = read(file_name, bytes).unwrap();
+            assert_eq!(layers.len(), 1, "{file_name}");
+            assert_eq!(layers[0].report.skipped, 1, "{file_name}");
+            assert_eq!(
+                layers[0].report.messages.iter().map(|m| (m.as_str(), m.loss)).collect::<Vec<_>>(),
+                [("control: 1 placemarks without a geometry RustGIS draws were skipped", Some(crate::loss::LossCode::DroppedFeature))],
+                "{file_name}"
+            );
+        }
+        let clean = read("clean.kml", b"<kml><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></kml>").unwrap();
+        assert!(clean.iter().all(|layer| layer.report.messages.is_empty()));
     }
 
     #[test]

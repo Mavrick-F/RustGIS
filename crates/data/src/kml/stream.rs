@@ -16,7 +16,7 @@ use std::path::Path;
 use quick_xml::events::{BytesStart, Event};
 use roxmltree::{Node, ParsingOptions};
 
-use super::{Columns, FIXED, GroundOverlay, KINDS, Layer, MAX_DEPTH, MAX_OVERLAYS, Overlays, Reader, Row};
+use super::{Columns, FIXED, GroundOverlay, KINDS, Layer, MAX_OVERLAYS, Overlays, Reader, Row};
 use crate::columns::ReadBuilder;
 use crate::io::TextColumn;
 use crate::{DataError, Dataset, FieldType, ReadReport, Result, Value};
@@ -101,9 +101,11 @@ pub fn with_reads_from_file_above<T>(len: u64, f: impl FnOnce() -> T) -> T {
 pub struct FileRead {
     pub layers: Vec<Layer>,
     pub overlays: std::result::Result<Overlays, String>,
-    /// What to say of the links to other KML files left unread, when there is no layer to say it
-    /// with: a loss beside drawn overlays, else why nothing is drawn.
+    /// Links left unread when no vector layer can report them. The caller reports these
+    /// beside a drawn overlay or includes them in the refusal if nothing can be drawn.
     pub unread_links: Option<String>,
+    /// Model placemarks left unread when there is no layer to carry their loss notice.
+    pub unread_models: Option<String>,
     /// The file's version as it was read.
     pub stamp: Stamp,
     /// The bytes the whole-read budget leaves beside the layers and a KMZ's pictures, for the
@@ -289,15 +291,17 @@ fn read_file_with(path: &Path, pictures: bool) -> Result<FileRead> {
     // With no layer to say them with: refused here for layers only, else left to the caller, which
     // knows once the overlays are drawn whether anything is.
     let mut unread_links = None;
-    if layers.is_empty() && reader.network_links > 0 {
-        let said = super::links_said(reader.network_links);
+    let mut unread_models = None;
+    if layers.is_empty() && (reader.network_links > 0 || reader.skipped_models > 0) {
         if !pictures {
+            let said = super::nothing_to_draw_said(reader.skipped_models, reader.network_links);
             return Err(DataError::Format(format!("{file_name}: nothing to draw: {said}")));
         }
-        unread_links = Some(said);
+        unread_links = (reader.network_links > 0).then(|| super::links_said(reader.network_links));
+        unread_models = (reader.skipped_models > 0).then(|| super::models_said(reader.skipped_models));
     }
     doc.version.check(&doc.file, &file_name)?;
-    Ok(FileRead { layers, overlays, unread_links, room, _reserved: reserved, stamp: Stamp(doc.version) })
+    Ok(FileRead { layers, overlays, unread_links, unread_models, room, _reserved: reserved, stamp: Stamp(doc.version) })
 }
 
 /// Moves what the passes share (styles, style maps, extended data keys, inline styles, and the
@@ -694,9 +698,8 @@ enum Found {
 
 /// An open element, as [`super::Reader::walk`] would visit it.
 struct Frame {
-    /// The depth the walk visits its children at, when it does: those of the document, of `kml`,
-    /// `Document` and `Folder` elements it visits, within [`MAX_DEPTH`].
-    walk: Option<usize>,
+    /// Whether the walk visits this container's children.
+    walk: bool,
     /// The namespace declarations it makes, and the bytes they hold.
     declared: usize,
     declared_bytes: usize,
@@ -793,16 +796,11 @@ fn walk(
         let local = e.local_name();
         let local: &str = local.as_ref();
         // Visited by the walk: a child of the document or of a container it visits.
-        let visited = match frames.last() {
-            Some(parent) => parent.walk,
-            None => Some(0),
-        };
-        let mut frame = Frame { walk: None, declared: 0, declared_bytes: 0, folder: None };
+        let visited = frames.last().is_none_or(|parent| parent.walk);
+        let mut frame = Frame { walk: false, declared: 0, declared_bytes: 0, folder: None };
         if capture.is_none() {
-            if let Some(at) = visited {
-                if matches!(local, "Folder" | "Document" | "kml") {
-                    frame.walk = (at < MAX_DEPTH).then_some(at + 1);
-                }
+            if visited {
+                frame.walk = matches!(local, "Folder" | "Document" | "kml");
                 if local == "Folder" {
                     frame.folder = Some((opened, false));
                     if pass != Pass::Scan {
@@ -827,7 +825,7 @@ fn walk(
                         None => None,
                     }
                 }
-                _ if visited.is_none() => None,
+                _ if !visited => None,
                 _ if local == "Placemark" => Some(Found::Placemark),
                 Pass::Tally if local == "NetworkLink" => Some(Found::NetworkLink),
                 _ => None,
@@ -1073,17 +1071,23 @@ impl<R: BufRead> BufRead for Tee<R> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_DEPTH;
     use super::*;
 
     /// `text` written to a file of its own, read from it.
     fn from_file(file_name: &str, text: &[u8]) -> Result<FileRead> {
-        let dir = std::env::temp_dir().join(format!("rustgis-kml-stream-{}-{}", std::process::id(), file_name.replace('.', "-")));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(file_name);
+        read_fixture(file_name, text, true)
+    }
+
+    fn layers_from_file(file_name: &str, text: &[u8]) -> Result<Vec<Layer>> {
+        read_fixture(file_name, text, false).map(|file| file.layers)
+    }
+
+    fn read_fixture(file_name: &str, text: &[u8], pictures: bool) -> Result<FileRead> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file_name);
         std::fs::write(&path, text).unwrap();
-        let read = read_file(&path);
-        let _ = std::fs::remove_dir_all(&dir);
-        read
+        read_file_with(&path, pictures)
     }
 
     fn same(file_name: &str, text: &[u8]) {
@@ -1114,6 +1118,168 @@ mod tests {
     }
 
     const NS: &str = r#"xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema""#;
+
+    #[test]
+    fn a_kept_placemark_reports_its_models_once_without_losing_the_feature() {
+        use crate::loss::LossCode;
+        let point = "<Point><coordinates>1,2</coordinates></Point>";
+        for (extra, count) in [("", 0), ("<Model/>", 1), ("<MultiGeometry><Model/><Model/></MultiGeometry>", 1)] {
+            let text = format!("<kml><Placemark><MultiGeometry>{point}{extra}</MultiGeometry></Placemark></kml>");
+            let kmz = crate::zip::write(&[("doc.kml".into(), text.as_bytes().to_vec())]).unwrap();
+            for (name, bytes) in [("kept-model.kml", text.as_bytes()), ("kept-model.kmz", kmz.as_slice())] {
+                same(name, bytes);
+                let layers = super::super::read(name, bytes).unwrap();
+                assert_eq!(layers.len(), 1);
+                let layer = &layers[0];
+                assert_eq!(layer.dataset.features.len(), 1);
+                assert_eq!(layer.report.skipped, 0);
+                assert_eq!(layer.report.messages.len(), count, "{name}: {extra}");
+                if count == 1 {
+                    let note = &layer.report.messages[0];
+                    assert_eq!(note.loss, Some(LossCode::DroppedElement));
+                    assert!(note.text.ends_with("3D model on 1 placemark"), "{}", note.text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn models_beyond_the_geometry_depth_limit_are_still_reported() {
+        let point = "<Point><coordinates>1,2</coordinates></Point>";
+        for depth in [MAX_DEPTH, MAX_DEPTH + 1, MAX_DEPTH + 4] {
+            for (kept, nested) in [(point, "<Model/>"), ("", "<Model/>"), (point, "<ExtendedData><Model/></ExtendedData>")] {
+                let text = format!(
+                    "<kml><Placemark>{kept}{}{nested}{}</Placemark></kml>",
+                    "<MultiGeometry>".repeat(depth),
+                    "</MultiGeometry>".repeat(depth)
+                );
+                let kmz = crate::zip::write(&[("doc.kml".into(), text.as_bytes().to_vec())]).unwrap();
+                for (name, bytes) in [("deep-model.kml", text.as_bytes()), ("deep-model.kmz", kmz.as_slice())] {
+                    for read in [super::super::read(name, bytes), layers_from_file(name, bytes)] {
+                        if kept.is_empty() {
+                            let error = read.err().unwrap().to_string();
+                            assert!(error.contains("1 placemark is a 3D model"), "{name} at depth {depth}: {error}");
+                        } else {
+                            let layers = read.unwrap();
+                            assert_eq!(layers.len(), 1);
+                            let layer = &layers[0];
+                            assert_eq!(layer.dataset.features.len(), 1);
+                            assert_eq!(layer.report.skipped, 0);
+                            let notes = &layer.report.messages;
+                            if nested == "<Model/>" {
+                                assert_eq!(notes.len(), 1, "{name} at depth {depth}");
+                                assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedElement));
+                                assert!(notes[0].text.ends_with("3D model on 1 placemark"));
+                            } else {
+                                assert!(notes.is_empty(), "a Model in metadata is not a geometry");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deeply_nested_folders_still_report_model_placemarks() {
+        let point = "<Placemark><Point><coordinates>1,2</coordinates></Point></Placemark>";
+        let model = "<Placemark><MultiGeometry><Model/><Model/></MultiGeometry></Placemark>";
+        let metadata = "<ExtendedData><Placemark><Model/></Placemark></ExtendedData>";
+        // The old folder walk stopped after 63 folders under the kml root.
+        for folders in [63, 64, 67] {
+            for (kept, nested) in [("", model), (point, model), (point, metadata)] {
+                let text = format!("<kml>{kept}{}{nested}{}</kml>", "<Folder>".repeat(folders), "</Folder>".repeat(folders));
+                let kmz = crate::zip::write(&[("doc.kml".into(), text.as_bytes().to_vec())]).unwrap();
+                for (name, bytes) in [("folders.kml", text.as_bytes()), ("folders.kmz", kmz.as_slice())] {
+                    for read in [super::super::read(name, bytes), layers_from_file(name, bytes)] {
+                        if kept.is_empty() {
+                            let error = read.err().unwrap().to_string();
+                            assert!(error.contains("1 placemark is a 3D model"), "{name}, {folders} folders: {error}");
+                            continue;
+                        }
+                        let layers = read.unwrap();
+                        assert_eq!(layers.len(), 1);
+                        assert_eq!(layers[0].dataset.features.len(), 1);
+                        let report = &layers[0].report;
+                        let count = usize::from(nested == model);
+                        assert_eq!(report.skipped, count);
+                        assert_eq!(report.messages.len(), count);
+                        if let Some(note) = report.messages.first() {
+                            assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature));
+                            assert!(note.text.contains("1 placemark is a 3D model"), "{}", note.text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deeply_nested_points_survive_with_and_without_a_model() {
+        for model in ["", "<Model/>"] {
+            let text = format!(
+                "<kml><Folder><name>Outer</name>{}<Folder><name>Inner</name>\
+                 <Placemark><MultiGeometry><Point><coordinates>1,2</coordinates></Point>{model}</MultiGeometry></Placemark>\
+                 </Folder>{}</Folder><Placemark><Point><coordinates>3,4</coordinates></Point></Placemark></kml>",
+                "<Folder>".repeat(64),
+                "</Folder>".repeat(64)
+            );
+            let kmz = crate::zip::write(&[("doc.kml".into(), text.as_bytes().to_vec())]).unwrap();
+            for (name, bytes) in [("nested.kml", text.as_bytes()), ("nested.kmz", kmz.as_slice())] {
+                for read in [super::super::read(name, bytes), layers_from_file(name, bytes)] {
+                    let layers = read.unwrap();
+                    assert_eq!(layers.len(), 1);
+                    let layer = &layers[0];
+                    let ds = &layer.dataset;
+                    assert_eq!(ds.features.len(), 2, "{name}");
+                    assert_eq!(ds.features[0].geometry, Some(crate::Geometry::Point(crate::Coord::new(1.0, 2.0))));
+                    assert_eq!(ds.features[1].geometry, Some(crate::Geometry::Point(crate::Coord::new(3.0, 4.0))));
+                    let folder = ds.field_index("folder").unwrap();
+                    assert_eq!(ds.value(0, folder), &crate::Value::Text("Outer / Inner".into()));
+                    assert_eq!(ds.value(1, folder), &crate::Value::Null);
+                    assert_eq!(layer.report.skipped, 0);
+                    let notes = &layer.report.messages;
+                    if model.is_empty() {
+                        assert!(notes.is_empty(), "{notes:?}");
+                    } else {
+                        assert_eq!(notes.len(), 1);
+                        assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedElement));
+                        assert!(notes[0].text.ends_with("3D model on 1 placemark"), "{}", notes[0].text);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn model_only_streamed_documents_explain_why_nothing_can_be_drawn() {
+        let one = b"<kml><Placemark><Model/></Placemark></kml>";
+        let two = b"<kml><Placemark><Model/></Placemark><Placemark><Model/></Placemark></kml>";
+        let kmz = crate::zip::write(&[("doc.kml".into(), two.to_vec())]).unwrap();
+        let one_error = layers_from_file("model-only.kml", one).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(one_error.ends_with("nothing to draw: 1 placemark is a 3D model, which RustGIS doesn't read"), "{one_error}");
+        let two_error = layers_from_file("models-only.kmz", &kmz).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(two_error.ends_with("nothing to draw: 2 placemarks are 3D models, which RustGIS doesn't read"), "{two_error}");
+        let full = from_file("models-only-full.kml", one).unwrap();
+        assert_eq!(full.unread_models.as_deref(), Some("1 placemark is a 3D model, which RustGIS doesn't read"));
+
+        let mixed =
+            b"<kml><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark><Placemark><Model/></Placemark><Placemark/></kml>";
+        let mixed_kmz = crate::zip::write(&[("doc.kml".into(), mixed.to_vec())]).unwrap();
+        for (file_name, bytes) in [("mixed-stream.kml", mixed.as_slice()), ("mixed-stream.kmz", mixed_kmz.as_slice())] {
+            let file = from_file(file_name, bytes).unwrap();
+            assert_eq!(file.layers.len(), 1, "{file_name}");
+            assert_eq!(file.layers[0].report.skipped, 2, "{file_name}");
+            assert_eq!(
+                file.layers[0].report.messages.iter().map(|m| (m.as_str(), m.loss)).collect::<Vec<_>>(),
+                [(
+                    "mixed-stream: 2 placemarks without a geometry RustGIS draws were skipped; 1 of them is a 3D model, which RustGIS doesn't read",
+                    Some(crate::loss::LossCode::DroppedFeature)
+                )],
+                "{file_name}"
+            );
+        }
+    }
 
     /// A document read a placemark at a time gives the layers it gives read whole: folders named
     /// after their placemarks, styles and maps defined after the placemarks naming them, schemas

@@ -1627,6 +1627,12 @@ both and need nothing new.
 A tile layer drawn from a style file on this computer, or a saved `map.addTiles` step that adds one: an older
 reader can't keep the layer. A style read from the web needs nothing.
 
+## `trace-network-flow`
+
+A saved Trace Network (`traceNetwork`) with a `flowField` (#4260), in the containers `slope-percent` covers: an
+older reader would trace along the drawing order, possibly the opposite way, warning only that it ignored the key.
+A blank field or a `connected` trace needs nothing.
+
 ## `unique-heading`
 
 A heading over Unique Values' classes, stored as `heading` on a layer or in a saved style, or brought by a

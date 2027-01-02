@@ -259,6 +259,12 @@ row 65,536 is currently refused because the XLS reader cannot handle that refere
 
 **Home › Add › Add Data › Graphics Layer** adds a layer for [drawn graphics](cartography.md#graphics),
 and **Data › Layer Templates** adds empty layers with ready-made schemas to draw into.
+The `layer.new` command creates a project-only editable point, line or polygon layer with no template fields.
+Give `geometry`, optional `name`, `crs` (the project's by default) and `fields` as
+`[{"name":"…","type":"text"}]`. It doesn't write a file or support Z/M geometry or
+storage-specific field widths and precision. If the map already has a layer named Roads,
+asking for Roads again returns the name `Roads (2)`. The name must fit within 200 characters
+including the suffix. Use the returned name or layer ID in later commands.
 
 Dates and date-times remain typed when reading Shapefile, GeoPackage, GeoParquet, local
 FlatGeobuf, FileGDB, workbook date cells and GPX timestamps. Ordinary spreadsheet text that
@@ -1344,7 +1350,9 @@ Data Sources** also opens it) gathers the places data comes from:
   connections with one address. The name is the connection's when the dataset was added:
   renaming a connection changes it only when something is added from it again. An add that
   fails, or is cancelled before it lands, isn't listed.
-- **Folders**: the folders connected to the Browser (**Add Folder…**; desktop).
+- **Folders**: the folders connected to the Browser (**Add Folder…**; desktop). The Browser lists the
+  files in them that Add Data offers, and projects, up to 300 entries a folder, and says how many
+  more there are.
 - **Connections**: named services, databases, STAC APIs and S3 endpoints, organised by optional
   groups. **New Connection ▾** opens a kind-specific form. Click a connection to open it: its
   datasets are listed under it, a level at a time as you open its folders, with **Refresh**

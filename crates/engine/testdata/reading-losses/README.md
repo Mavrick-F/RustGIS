@@ -207,7 +207,8 @@ but not covered here, not necessarily a known bug. CRS assumptions remain separa
 | MapInfo MIF/MID | Unreadable object, arc with equal angles, short part/ring, a character set that is missing or unknown, a byte outside it | Other geometry and attribute conversion |
 | OSM PBF | Missing member/node, unclosed/outside inner ring | Other relations, attributes; native coordinates are XY |
 | Feature-service PBF (distinct sniffed PBF parser) | Point Z and M, separately | Other geometries/dimensions, geometry members, attributes |
-| GeoPackage / FlatGeobuf / GeoParquet / FileGDB (distinct readers) | Z in each | M, members/parts/curves where supported, attributes |
+| GeoPackage / FlatGeobuf / FileGDB (distinct readers) | Z in each | M, members/parts/curves where supported, attributes |
+| GeoParquet | Z, infinite Z, spherical edges, unreadable vertical CRS, coordinate epoch, unknown CRS, wide decimals, unread column types, unreadable line parts, invalid dates, sub-microsecond timestamps, GeoArrow refusal, rows without geometry | M, area-read unlocated features, Brotli refusal |
 | LAS/LAZ | None in this paired corpus | Sampling, dimensions/attributes; geometry members/holes inapplicable |
 | XLSX | WKT Z/members, error-valued attribute | M, other geometry, dates/formulas/names/encoding |
 | ODS / XLS (distinct workbook parsers) | WKT Z/members in each | M, other geometry, dates/errors/names/encoding |

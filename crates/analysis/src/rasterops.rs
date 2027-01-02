@@ -714,7 +714,7 @@ fn band_math_extras_on(
     extras: &[ExtraBand<'_>],
 ) -> Result<(Vec<f32>, usize, usize), String> {
     let primary_bands = r.band_count();
-    let e = Expr::parse_with_extras(expr, &r.name, primary_bands, extras)?;
+    let e = BandMathProgram::compile(&Expr::parse_with_extras(expr, &r.name, primary_bands, extras)?);
     let (w, h) = (r.width as usize, r.height as usize);
     let expected = w.checked_mul(h).ok_or_else(|| format!("not enough memory for a {w} × {h} raster"))?;
     for extra in extras {
@@ -736,8 +736,8 @@ fn band_math_extras_on(
     crate::parallel::for_each_row(
         out.chunks_mut(w),
         threads,
-        || vec![0.0f64; total_slots],
-        |vals, row, line: &mut [f32]| {
+        || (vec![0.0f64; total_slots], Vec::new()),
+        |(vals, stack), row, line: &mut [f32]| {
             for (col, slot) in line.iter_mut().enumerate() {
                 let i = row * w + col;
                 for (bi, b) in r.bands.iter().enumerate() {
@@ -757,7 +757,7 @@ fn band_math_extras_on(
                     skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
-                *slot = stored_counting(e.eval(vals), &past);
+                *slot = stored_counting(e.eval(stack, |i| vals.get(i).copied().unwrap_or(f64::NAN)), &past);
             }
         },
     )?;
@@ -788,16 +788,16 @@ pub fn remap(r: &Raster, b: usize, ranges: &[(f64, f64, f64)], keep: bool) -> Re
         || (),
         |_, i| {
             let Some(v) = d.get(i).copied().filter(|v| r.is_valid(*v)) else { return NODATA };
-            let x = v as f64;
-            match ranges.iter().find(|(lo, hi, _)| x >= *lo && x < *hi) {
-                Some((_, _, new)) => stored_counting(*new, &past),
-                None if keep => v,
-                None => NODATA,
-            }
+            stored_counting(remap_value(f64::from(v), ranges, keep), &past)
         },
     )?;
     let empty = ranges.iter().filter(|(lo, hi, _)| lo >= hi).map(|(lo, hi, _)| (*lo, *hi)).collect();
     Ok(Remap { cells, empty, past_f32: past.into_inner() })
+}
+
+/// A remap's value before storage, given an already normalized input (NaN for no-data).
+pub fn remap_value(x: f64, ranges: &[(f64, f64, f64)], keep: bool) -> f64 {
+    ranges.iter().find(|(lo, hi, _)| x >= *lo && x < *hi).map_or(if keep { x } else { f64::NAN }, |(_, _, value)| *value)
 }
 
 /// The one notice for remap ranges that match nothing, each with the raster it was given for,
@@ -4237,6 +4237,17 @@ impl Placed {
         (self.cols.clone(), self.rows.clone())
     }
 
+    /// Heap storage of the projected rings, including the buffers that describe them.
+    pub(crate) fn storage_bytes(&self) -> usize {
+        self.parts.iter().fold(self.parts.capacity().saturating_mul(std::mem::size_of::<PlacedPart>()), |total, part| {
+            part.rings
+                .iter()
+                .fold(total.saturating_add(part.rings.capacity().saturating_mul(std::mem::size_of::<Vec<(f64, f64)>>())), |total, ring| {
+                    total.saturating_add(ring.capacity().saturating_mul(std::mem::size_of::<(f64, f64)>()))
+                })
+        })
+    }
+
     /// The cells inside the polygons and their window, as [`polygon_mask`] gives them. It sets
     /// aside a byte for each cell of [`Placed::window`].
     pub fn mask(&self) -> Result<Option<(Range<u32>, Range<u32>, Vec<bool>)>, String> {
@@ -4508,56 +4519,94 @@ pub(crate) fn zonal_statistics_from(
     Ok(accs.iter().map(Accumulator::stats).collect())
 }
 
+/// A window of columns and rows on the full-resolution raster grid.
+pub type ZoneWindow = (Range<u32>, Range<u32>);
+
 /// A consumer of a full-resolution block and its placement on the original grid.
 pub type ZoneBlock<'a> = dyn FnMut(&Raster, (u32, u32), Range<u32>, Range<u32>) -> Result<(), String> + 'a;
 
-/// Reads a zone in bounded blocks, left to right within each strip and top to bottom across strips.
+/// Reads zones in bounded blocks, left to right within each strip and top to bottom across strips.
 pub trait ZoneRaster {
     /// The transform and dimensions of the full-resolution grid.
     fn grid(&self) -> (GeoTransform, (u32, u32));
 
     /// Visits each block intersecting the window, with its position on the full grid.
-    fn visit(&self, window: (Range<u32>, Range<u32>), block: &mut ZoneBlock<'_>) -> Result<(), String>;
+    fn visit(&self, window: ZoneWindow, block: &mut ZoneBlock<'_>) -> Result<(), String>;
+
+    /// Visits disjoint blocks covering the windows. Tile readers can skip gaps in the union.
+    fn visit_union(&self, windows: &[ZoneWindow], block: &mut ZoneBlock<'_>) -> Result<(), String> {
+        let Some((cols, rows)) = windows.first() else { return Ok(()) };
+        let (mut cols, mut rows) = (cols.clone(), rows.clone());
+        for (x, y) in windows.iter().skip(1) {
+            crate::control::check()?;
+            cols = cols.start.min(x.start)..cols.end.max(x.end);
+            rows = rows.start.min(y.start)..rows.end.max(y.end);
+        }
+        self.visit((cols, rows), block)
+    }
 }
 
 pub(crate) fn zonal_statistics_blocks(
     source: &dyn ZoneRaster,
-    to: ToWorld<'_>,
     bands: &[usize],
-    polygons: &[Vec<Vec<Coord>>],
-    failed_parts: &mut Vec<usize>,
+    zones: &[Option<Placed>],
     threads: Option<usize>,
-) -> Result<Vec<ZoneStats>, String> {
-    let (transform, size) = source.grid();
-    let mut accs = (0..bands.len()).map(|_| Accumulator::new()).collect::<Vec<_>>();
-    if let Some(placed) = Placed::new(to, &transform, size, polygons, failed_parts)? {
-        source.visit(placed.window(), &mut |r, at, cols, rows| {
-            let mask = placed.block_mask(&cols, &rows)?;
-            let threads = threads.unwrap_or_else(|| rustgis_data::threads::max().min(bands.len()));
-            if threads <= 1 || bands.len() <= 1 || mask.len() < crate::parallel::MIN_ROW_WORK {
-                return accumulate_zone(r, at, bands, cols, rows, &mask, &mut accs);
+) -> Result<Vec<Vec<ZoneStats>>, String> {
+    let extent = |(x, y): &ZoneWindow| Extent::new(x.start.into(), y.start.into(), x.end.into(), y.end.into());
+    let windows: Vec<_> = zones.iter().map(|z| z.as_ref().map(Placed::window)).collect();
+    let index = crate::tools::ExtentIndex::with_checks(
+        windows.iter().map(|window| window.as_ref().map_or(Extent::EMPTY, extent)),
+        crate::control::check,
+    )?;
+    let covered: Vec<_> = windows.iter().flatten().cloned().collect();
+    let mut totals = vec![vec![Accumulator::new(); bands.len()]; zones.len()];
+    let mut hits = Vec::new();
+    let mut work = Vec::new();
+    source.visit_union(&covered, &mut |r, at, cols, rows| {
+        crate::control::check()?;
+        index.checked_candidates_into(&Extent::new(cols.start.into(), rows.start.into(), cols.end.into(), rows.end.into()), &mut hits)?;
+        work.clear();
+        for &i in &hits {
+            let Some(Some((x, y))) = windows.get(i) else { continue };
+            let cols = cols.start.max(x.start)..cols.end.min(x.end);
+            let rows = rows.start.max(y.start)..rows.end.min(y.end);
+            if !cols.is_empty() && !rows.is_empty() {
+                work.push((i, cols, rows));
             }
-            // Each band follows the same block and within-block cell order on any thread.
-            // With column splits, this order can round differently from a whole-raster scan.
-            accs = crate::parallel::try_map_by(
-                bands.len(),
-                threads,
-                1,
-                false,
-                || (),
-                |_, i| {
-                    let (Some(band), Some(acc)) = (bands.get(i), accs.get(i)) else {
-                        return Err::<Accumulator, String>("a zonal statistics band is missing".into());
-                    };
-                    let mut acc = acc.clone();
-                    accumulate_zone(r, at, std::slice::from_ref(band), cols.clone(), rows.clone(), &mask, std::slice::from_mut(&mut acc))?;
-                    Ok(acc)
-                },
-            )?;
-            Ok(())
-        })?;
-    }
-    Ok(accs.iter().map(Accumulator::stats).collect())
+        }
+        let area = |c: &Range<u32>, r: &Range<u32>| c.len().saturating_mul(r.len());
+        // A worker also holds the scanline's edge, active-edge and intersection buffers.
+        let scratch = work
+            .iter()
+            .map(|(i, c, r)| {
+                let geometry = zones.get(*i).and_then(Option::as_ref).map_or(0, Placed::storage_bytes);
+                area(c, r).saturating_add(geometry.saturating_mul(6))
+            })
+            .max()
+            .unwrap_or(1);
+        let cells = work.iter().map(|(_, c, r)| area(c, r)).fold(0_usize, usize::saturating_add);
+        let workers = crate::parallel::threads_for_rows(work.len(), cells, scratch).min(threads.unwrap_or(usize::MAX));
+        // Each zone sees the same blocks and cells in the same order on any number of threads.
+        let updated = crate::parallel::try_map_chunks_on(
+            &work,
+            workers,
+            || (),
+            |_, _, (i, cols, rows)| {
+                let placed = zones.get(*i).and_then(Option::as_ref).ok_or("zone is missing")?;
+                let mut accs = totals.get(*i).cloned().ok_or("zone statistics are missing")?;
+                let mask = placed.block_mask(cols, rows)?;
+                accumulate_zone(r, at, bands, cols.clone(), rows.clone(), &mask, &mut accs)?;
+                Ok::<_, String>(accs)
+            },
+        )?;
+        for ((i, _, _), stats) in work.iter().zip(updated) {
+            if let Some(slot) = totals.get_mut(*i) {
+                *slot = stats;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(totals.iter().map(|accs| accs.iter().map(Accumulator::stats).collect()).collect())
 }
 
 fn accumulate_zone(
@@ -4570,23 +4619,20 @@ fn accumulate_zone(
     accs: &mut [Accumulator],
 ) -> Result<(), String> {
     let w = cols.len();
-
-    for (ri, row) in rows.enumerate() {
-        crate::control::check()?;
-        let line_offset = ri * w;
-        let line = match mask.get(line_offset..line_offset + w) {
-            Some(l) => l,
-            None => continue,
-        };
-        for (ci, &inside) in line.iter().enumerate() {
-            if !inside {
-                continue;
-            }
-            let col = cols.start + ci as u32;
-            for (acc_idx, &band) in bands.iter().enumerate() {
-                if let Some(v) = r.value(band, i64::from(col) - i64::from(at.0), i64::from(row) - i64::from(at.1))
-                    && let Some(acc) = accs.get_mut(acc_idx)
-                {
+    let left = cols.start.checked_sub(at.0).ok_or("zone columns start outside their raster block")? as usize;
+    let top = rows.start.checked_sub(at.1).ok_or("zone rows start outside their raster block")? as usize;
+    let stride = r.width as usize;
+    if left.saturating_add(w) > stride || top.saturating_add(rows.len()) > r.height as usize {
+        return Err("zone window extends outside its raster block".into());
+    }
+    for (&band, acc) in bands.iter().zip(accs) {
+        let data = r.bands.get(band).ok_or("a zonal statistics band is missing")?;
+        for (i, kept) in mask.chunks_exact(w.max(1)).enumerate() {
+            crate::control::check()?;
+            let start = (top + i) * stride + left;
+            let values = data.data.get(start..start + w).ok_or("zone row is missing from its raster block")?;
+            for (&inside, &v) in kept.iter().zip(values) {
+                if inside && r.is_valid(v) {
                     acc.add(f64::from(v));
                 }
             }
@@ -5229,166 +5275,257 @@ impl Expr {
             }
         }
     }
+}
 
-    fn eval(&self, v: &[f64]) -> f64 {
+impl BinOp {
+    fn apply(self, a: f64, b: f64) -> f64 {
+        if !a.is_finite() || !b.is_finite() {
+            return f64::NAN;
+        }
         match self {
-            Expr::Num(x) => *x,
-            Expr::NoData => f64::NAN,
-            Expr::Band(i) => v.get(*i).copied().unwrap_or(f64::NAN),
-            Expr::Neg(e) => {
-                let x = e.eval(v);
-                if x.is_finite() { -x } else { f64::NAN }
-            }
-            Expr::Not(e) => {
-                let x = e.eval(v);
-                if !x.is_finite() {
+            BinOp::Add => a + b,
+            BinOp::Sub => a - b,
+            BinOp::Mul => a * b,
+            BinOp::Div => {
+                if b != 0.0 {
+                    a / b
+                } else {
                     f64::NAN
-                } else if x == 0.0 {
+                }
+            }
+            BinOp::Pow => a.powf(b),
+            BinOp::Lt => {
+                if a < b {
                     1.0
                 } else {
                     0.0
+                }
+            }
+            BinOp::Le => {
+                if a <= b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BinOp::Gt => {
+                if a > b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BinOp::Ge => {
+                if a >= b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BinOp::Eq => {
+                if a == b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BinOp::Ne => {
+                if a != b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BinOp::And => {
+                if a != 0.0 && b != 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BinOp::Or => {
+                if a != 0.0 || b != 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+impl UnaryFn {
+    fn apply(self, x: f64) -> f64 {
+        if !x.is_finite() {
+            return f64::NAN;
+        }
+        match self {
+            UnaryFn::Sqrt => x.sqrt(),
+            UnaryFn::Abs => x.abs(),
+            UnaryFn::Exp => x.exp(),
+            UnaryFn::Ln => x.ln(),
+            UnaryFn::Log10 => x.log10(),
+            UnaryFn::Round => x.round(),
+            UnaryFn::Floor => x.floor(),
+            UnaryFn::Ceil => x.ceil(),
+            UnaryFn::Int => x.trunc(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MathOp {
+    Literal(f64),
+    Band(usize),
+    Neg,
+    Not,
+    Binary(BinOp),
+    Unary(UnaryFn),
+    Extreme { count: usize, min: bool },
+    IsNull,
+    // A missing condition leaves no-data and skips both arms.
+    Choose { zero: usize, missing: usize },
+    Jump(usize),
+}
+
+/// A parsed expression ready to evaluate repeatedly over cells on the same grid.
+pub struct BandMathProgram {
+    ops: Vec<MathOp>,
+}
+
+impl BandMathProgram {
+    fn compile(expr: &Expr) -> Self {
+        let mut ops = Vec::new();
+        Self::emit(expr, &mut ops);
+        Self { ops }
+    }
+
+    /// Compile an expression with aliases for bands on its primary raster.
+    pub fn on_primary(expr: &str, name: &str, bands: usize, aliases: &[(String, usize)]) -> Result<Self, String> {
+        let extras: Vec<_> = aliases.iter().map(|(layer, band)| ExtraBand { layer, band: *band, data: &[], nodata: None }).collect();
+        let mut program = Self::compile(&Expr::parse_with_extras(expr, name, bands, &extras)?);
+        for op in &mut program.ops {
+            if let MathOp::Band(i) = op
+                && let Some((_, band)) = i.checked_sub(bands).and_then(|idx| aliases.get(idx))
+            {
+                *i = *band;
+            }
+        }
+        Ok(program)
+    }
+
+    fn emit(expr: &Expr, ops: &mut Vec<MathOp>) {
+        let op = match expr {
+            Expr::Num(x) => MathOp::Literal(*x),
+            Expr::NoData => MathOp::Literal(f64::NAN),
+            Expr::Band(b) => MathOp::Band(*b),
+            Expr::Neg(x) | Expr::Not(x) | Expr::IsNull(x) | Expr::Unary(_, x) => {
+                Self::emit(x, ops);
+                match expr {
+                    Expr::Neg(_) => MathOp::Neg,
+                    Expr::Not(_) => MathOp::Not,
+                    Expr::Unary(f, _) => MathOp::Unary(*f),
+                    _ => MathOp::IsNull,
                 }
             }
             Expr::Bin(a, op, b) => {
-                let (a, b) = (a.eval(v), b.eval(v));
-                if !a.is_finite() || !b.is_finite() {
-                    return f64::NAN;
-                }
-                match op {
-                    BinOp::Add => a + b,
-                    BinOp::Sub => a - b,
-                    BinOp::Mul => a * b,
-                    BinOp::Div => {
-                        if b != 0.0 {
-                            a / b
-                        } else {
-                            f64::NAN
-                        }
-                    }
-                    BinOp::Pow => a.powf(b),
-                    BinOp::Lt => {
-                        if a < b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::Le => {
-                        if a <= b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::Gt => {
-                        if a > b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::Ge => {
-                        if a >= b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::Eq => {
-                        if a == b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::Ne => {
-                        if a != b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::And => {
-                        if a != 0.0 && b != 0.0 {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::Or => {
-                        if a != 0.0 || b != 0.0 {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                }
+                Self::emit(a, ops);
+                Self::emit(b, ops);
+                MathOp::Binary(*op)
             }
-            Expr::Unary(f, e) => {
-                let x = e.eval(v);
-                if !x.is_finite() {
-                    return f64::NAN;
-                }
-                match f {
-                    UnaryFn::Sqrt => x.sqrt(),
-                    UnaryFn::Abs => x.abs(),
-                    UnaryFn::Exp => x.exp(),
-                    UnaryFn::Ln => x.ln(),
-                    UnaryFn::Log10 => x.log10(),
-                    UnaryFn::Round => x.round(),
-                    UnaryFn::Floor => x.floor(),
-                    UnaryFn::Ceil => x.ceil(),
-                    UnaryFn::Int => x.trunc(),
-                }
-            }
-            Expr::Min(args) => {
-                let mut best = f64::INFINITY;
+            Expr::Min(args) | Expr::Max(args) => {
                 for arg in args {
-                    let x = arg.eval(v);
-                    if !x.is_finite() {
-                        return f64::NAN;
-                    }
-                    if x < best {
-                        best = x;
-                    }
+                    Self::emit(arg, ops);
                 }
-                best
+                MathOp::Extreme { count: args.len(), min: matches!(expr, Expr::Min(_)) }
             }
-            Expr::Max(args) => {
-                let mut best = f64::NEG_INFINITY;
-                for arg in args {
-                    let x = arg.eval(v);
-                    if !x.is_finite() {
-                        return f64::NAN;
-                    }
-                    if x > best {
-                        best = x;
-                    }
-                }
-                best
-            }
-            Expr::IsNull(e) => {
-                if e.eval(v).is_finite() {
-                    0.0
-                } else {
-                    1.0
-                }
-            }
-            Expr::Con(cond, a, b) => {
-                let c = cond.eval(v);
-                if !c.is_finite() {
-                    f64::NAN
-                } else if c != 0.0 {
-                    a.eval(v)
-                } else {
-                    b.as_ref().map_or(f64::NAN, |e| e.eval(v))
-                }
-            }
-            Expr::SetNull(cond, a) => {
-                let c = cond.eval(v);
-                if !c.is_finite() || c != 0.0 { f64::NAN } else { a.eval(v) }
-            }
+            Expr::Con(cond, yes, no) => return Self::choice(cond, Some(yes), no.as_deref(), ops),
+            Expr::SetNull(cond, value) => return Self::choice(cond, None, Some(value), ops),
+        };
+        ops.push(op);
+    }
+
+    fn choice(cond: &Expr, yes: Option<&Expr>, no: Option<&Expr>, ops: &mut Vec<MathOp>) {
+        Self::emit(cond, ops);
+        let pick = ops.len();
+        ops.push(MathOp::Literal(f64::NAN));
+        match yes {
+            Some(yes) => Self::emit(yes, ops),
+            None => ops.push(MathOp::Literal(f64::NAN)),
         }
+        let jump = ops.len();
+        ops.push(MathOp::Literal(f64::NAN));
+        let zero = ops.len();
+        match no {
+            Some(no) => Self::emit(no, ops),
+            None => ops.push(MathOp::Literal(f64::NAN)),
+        }
+        let end = ops.len();
+        if let Some(op) = ops.get_mut(pick) {
+            *op = MathOp::Choose { zero, missing: end };
+        }
+        if let Some(op) = ops.get_mut(jump) {
+            *op = MathOp::Jump(end);
+        }
+    }
+
+    /// Evaluate a cell, reusing the worker's stack. Expression length bounds its capacity.
+    pub fn eval(&self, stack: &mut Vec<f64>, band: impl Fn(usize) -> f64) -> f64 {
+        // Common single-operation expressions need no stack or instruction dispatch.
+        match self.ops.as_slice() {
+            [MathOp::Band(i), MathOp::Literal(b), MathOp::Binary(op)] => return op.apply(band(*i), *b),
+            [MathOp::Band(i), MathOp::Band(j), MathOp::Binary(op)] => return op.apply(band(*i), band(*j)),
+            _ => {}
+        }
+        stack.clear();
+        let mut pc = 0;
+        while let Some(&op) = self.ops.get(pc) {
+            pc += 1;
+            let result = match op {
+                MathOp::Literal(x) => x,
+                MathOp::Band(i) => band(i),
+                MathOp::Neg => stack.pop().filter(|v| v.is_finite()).map_or(f64::NAN, |v| -v),
+                MathOp::Not => stack.pop().filter(|v| v.is_finite()).map_or(f64::NAN, |v| u8::from(v == 0.0).into()),
+                MathOp::Binary(op) => {
+                    let b = stack.pop().unwrap_or(f64::NAN);
+                    op.apply(stack.pop().unwrap_or(f64::NAN), b)
+                }
+                MathOp::Unary(f) => f.apply(stack.pop().unwrap_or(f64::NAN)),
+                MathOp::IsNull => u8::from(!stack.pop().is_some_and(f64::is_finite)).into(),
+                MathOp::Extreme { count, min } => {
+                    let start = stack.len().saturating_sub(count);
+                    let mut best = if min { f64::INFINITY } else { f64::NEG_INFINITY };
+                    for &x in stack.get(start..).unwrap_or_default() {
+                        if !x.is_finite() {
+                            best = f64::NAN;
+                            break;
+                        }
+                        if (min && x < best) || (!min && x > best) {
+                            best = x;
+                        }
+                    }
+                    stack.truncate(start);
+                    best
+                }
+                MathOp::Choose { zero, missing } => {
+                    let x = stack.pop().unwrap_or(f64::NAN);
+                    if x.is_finite() {
+                        if x == 0.0 {
+                            pc = zero;
+                        }
+                        continue;
+                    }
+                    pc = missing;
+                    f64::NAN
+                }
+                MathOp::Jump(to) => {
+                    pc = to;
+                    continue;
+                }
+            };
+            stack.push(result);
+        }
+        stack.pop().unwrap_or(f64::NAN)
     }
 }
 

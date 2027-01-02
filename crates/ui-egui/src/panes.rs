@@ -3412,6 +3412,46 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     crate::widgets::yield_touch_drag(ui.ctx(), area.id);
 }
 
+/// The most entries the Browser lists of a folder; it says how many more there are.
+const MAX_FOLDER_ENTRIES: usize = 300;
+
+/// The files the Browser's folders list: all that Add Data offers, and the projects, maps, layers
+/// and layouts that open from there.
+fn listed_extensions() -> Vec<&'static str> {
+    let mut exts = crate::add_data_extensions();
+    exts.extend_from_slice(rustgis_engine::data::raster::READ_EXTENSIONS);
+    // A file dialog filters by the last ending only. Of gzipped files, just delimited text opens.
+    exts.retain(|x| *x != "gz");
+    exts.extend(["csv.gz", "tsv.gz", "txt.gz", "dat.gz"]);
+    // A File Geodatabase's folder, listed as data.
+    exts.push("gdb");
+    exts.extend(["rgis", "rgisx", "rgispkg", "rgisfield", "rgismap", "rgismpk", "rgislyr", "rgislayout", "rgissetup"]);
+    exts
+}
+
+/// What the Browser lists of `dir`, folders first: whether it opens as a folder, its name and its
+/// path, and how many entries past [`MAX_FOLDER_ENTRIES`] were left out.
+fn folder_entries(dir: &std::path::Path) -> std::io::Result<(Vec<(bool, String, std::path::PathBuf)>, usize)> {
+    let exts = listed_extensions();
+    let listed = |name: &str| {
+        let name = name.to_lowercase();
+        exts.iter().any(|x| name.strip_suffix(x).is_some_and(|stem| stem.ends_with('.')))
+    };
+    let mut entries: Vec<(bool, String, std::path::PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            // A File Geodatabase's folder is data, listed and added like a file.
+            (e.path().is_dir() && !rustgis_engine::data::source::is_gdb_name(&name), name, e.path())
+        })
+        .filter(|(is_dir, name, _)| !name.starts_with('.') && (*is_dir || listed(name)))
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    let hidden = entries.len().saturating_sub(MAX_FOLDER_ENTRIES);
+    entries.truncate(MAX_FOLDER_ENTRIES);
+    Ok((entries, hidden))
+}
+
 fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let dir = app
         .table
@@ -3428,72 +3468,11 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         ui.label(egui::RichText::new(dir.display().to_string()).small().weak());
     });
-    let Ok(rd) = std::fs::read_dir(&dir) else {
+    let Ok((entries, hidden)) = folder_entries(&dir) else {
         ui.label(egui::RichText::new(tl!("Can't read this folder")).small().weak());
         return;
     };
-    let mut entries: Vec<(bool, String, std::path::PathBuf)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            // A File Geodatabase's folder is data, listed and added like a file.
-            (e.path().is_dir() && !rustgis_engine::data::source::is_gdb_name(&name), name, e.path())
-        })
-        .filter(|(d, n, _)| {
-            !n.starts_with('.')
-                && (*d
-                    || [
-                        "geojson",
-                        "json",
-                        "csv",
-                        "tsv",
-                        "txt",
-                        "dat",
-                        "csv.gz",
-                        "tsv.gz",
-                        "txt.gz",
-                        "dat.gz",
-                        "shp",
-                        "tif",
-                        "tiff",
-                        "asc",
-                        "grb",
-                        "grib",
-                        "grb2",
-                        "grib2",
-                        "hdf",
-                        // A GrADS descriptor, read with the data file it names (#3888).
-                        "ctl",
-                        // A File Geodatabase's folder, listed as data above.
-                        "gdb",
-                        // Databases holding several layers, which ask which to add (#934).
-                        "gpkg",
-                        "duckdb",
-                        "ddb",
-                        // ArcGIS packages, unpacked and their data added (#4159).
-                        "ppkx",
-                        "mpkx",
-                        "lpkx",
-                        "mpk",
-                        "lpk",
-                        "rgis",
-                        "rgisx",
-                        "rgispkg",
-                        "rgisfield",
-                        "rgismap",
-                        "rgismpk",
-                        "rgislyr",
-                        "rgislayout",
-                        "rgissetup",
-                    ]
-                    .iter()
-                    // SRTM height tiles and DTED.
-                    .chain(rustgis_engine::data::raster::ELEVATION_EXTENSIONS.iter())
-                    .any(|x| n.to_lowercase().ends_with(&format!(".{x}"))))
-        })
-        .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-    for (is_dir, name, path) in entries.into_iter().take(300) {
+    for (is_dir, name, path) in entries {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             let icon = if is_dir {
@@ -3522,6 +3501,9 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
             }
         });
+    }
+    if hidden > 0 {
+        ui.label(egui::RichText::new(crate::i18n::fmt("{n} more not shown.", &[("n", &hidden.to_string())])).small().weak());
     }
 }
 
@@ -3718,8 +3700,15 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
 /// as the pane's Run does: on a thread of its own, with progress and Cancel in the pane, on the
 /// desktop. While another tool runs, its form opens with these values instead, to run from there.
 /// A shell's interface ([`RustGisApp::chrome`]) has no Tools pane: it says so, and why a run
-/// couldn't start, in a notice.
+/// couldn't start, in a notice. A name two layers share is refused in a notice too, as by the form.
 pub(crate) fn run_tool_now(app: &mut RustGisApp, tool: &'static str, params: Value, ctx: &egui::Context) {
+    // No table of the form's: `params` are the caller's own.
+    if let Some(spec) = rustgis_engine::analysis::tool(tool)
+        && let Err(e) = check_tool_layers(app.session.map(), spec, &params, &HashMap::new())
+    {
+        app.session.notify(e, true);
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if app.gp.tool_run.is_some() || app.gp.plugin_run.is_some() {
@@ -4800,6 +4789,32 @@ fn tool_form_number(tool: &str, name: &str, text: &str) -> Value {
     }
 }
 
+/// Refuses a tool's parameters that name a layer whose name another one shares: the tool would
+/// read the first of them, whichever was picked (#6402). One of `tables` goes by its id, and a file
+/// by its path, so neither is refused.
+fn check_tool_layers(
+    map: &rustgis_engine::map::Map,
+    spec: &rustgis_engine::analysis::ToolSpec,
+    params: &Value,
+    tables: &HashMap<&'static str, u32>,
+) -> Result<(), String> {
+    for p in spec.params.iter().filter(|p| !tables.contains_key(p.name)) {
+        let Some(given) = params.get(p.name) else { continue };
+        let names = match p.kind {
+            ParamKind::RasterLayers | ParamKind::VectorLayers => rustgis_engine::analysis::layer_list(given).unwrap_or_default(),
+            ParamKind::Layer
+            | ParamKind::PolygonLayer
+            | ParamKind::PointLayer
+            | ParamKind::LineLayer
+            | ParamKind::RasterLayer
+            | ParamKind::VectorLayer => given.as_str().into_iter().collect(),
+            _ => continue,
+        };
+        names.into_iter().try_for_each(|name| crate::analysispane::check_unique_name(map, name))?;
+    }
+    Ok(())
+}
+
 /// Builds the form's parameters and starts the tool run.
 fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
@@ -4850,6 +4865,10 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
         }
     }
     let params = Value::Object(params);
+    if let Err(e) = check_tool_layers(app.session.map(), spec, &params, &app.gp.tables) {
+        app.gp.last = Some((false, vec![e]));
+        return;
+    }
     #[cfg(target_arch = "wasm32")]
     if builtin
         && rustgis_engine::cmd::gp::worker::supports(spec.id)
@@ -11825,6 +11844,66 @@ pub(crate) fn layout_menu(app: &mut RustGisApp, ui: &mut Ui, n: &str) {
 pub(crate) mod tests {
     use super::*;
 
+    /// The Browser pane with the folder `dir` open, in the whole window.
+    fn browsing(dir: &std::path::Path) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = RustGisApp::with_sample();
+        app.ui.left = Some(LeftPane::Catalog);
+        app.table.folder = Some(dir.to_path_buf());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(1280.0, 2000.0))
+            .with_max_steps(64)
+            .with_context_setup(|ctx| crate::theme::install_fonts(ctx, &[], None))
+            .build_ui_state(|ui, app: &mut RustGisApp| app.ui(ui), app);
+        h.run_steps(4);
+        h
+    }
+
+    /// The Browser's folders list every kind of file Add Data offers, so the two can't differ, with
+    /// the projects and items that open from there, and nothing else (#6625).
+    #[test]
+    fn the_browsers_folders_list_what_add_data_offers() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("parcels.gdb")).unwrap();
+        std::fs::create_dir(dir.path().join("2026")).unwrap();
+        let mut offered = crate::add_data_extensions();
+        offered.retain(|ext| *ext != "gz");
+        offered.extend(["png", "csv.gz", "tsv.gz", "txt.gz", "dat.gz", "rgis", "rgismap", "rgislayout"]);
+        offered.sort();
+        offered.dedup();
+        for ext in &offered {
+            std::fs::write(dir.path().join(format!("a {ext} file.{ext}")), "").unwrap();
+        }
+        for other in ["notes.docx", "png", ".hidden.tif", "backup.tar.gz", "SCAN.PNG"] {
+            std::fs::write(dir.path().join(other), "").unwrap();
+        }
+        let h = browsing(dir.path());
+        for ext in &offered {
+            assert!(h.query_by_label(&format!("a {ext} file.{ext}")).is_some(), ".{ext} isn't listed");
+        }
+        for name in ["parcels.gdb", "2026", "SCAN.PNG"] {
+            assert!(h.query_by_label(name).is_some(), "{name} isn't listed");
+        }
+        for name in ["notes.docx", "png", ".hidden.tif", "backup.tar.gz"] {
+            assert!(h.query_by_label(name).is_none(), "{name} is listed");
+        }
+        assert!(h.query_by_label_contains("more not shown").is_none());
+    }
+
+    /// A folder with more entries than the Browser lists says how many it left out (#6625).
+    #[test]
+    fn the_browsers_folders_say_how_many_entries_arent_shown() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..MAX_FOLDER_ENTRIES + 2 {
+            std::fs::write(dir.path().join(format!("IMG_{i:04}.jpg")), "").unwrap();
+        }
+        let h = browsing(dir.path());
+        assert!(h.query_by_label("IMG_0299.jpg").is_some());
+        assert!(h.query_by_label("IMG_0300.jpg").is_none());
+        assert!(h.query_by_label("2 more not shown.").is_some());
+    }
+
     #[test]
     fn lidar_grid_leaves_the_reference_optional_even_with_an_active_raster() {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
@@ -13277,6 +13356,55 @@ pub(crate) mod tests {
         let meaning = rustgis_engine::data::error::ErrorCode::FileNotFound.spec().meaning;
         assert_eq!(tip_cause(ambiguous), format!("/tmp/i: i/o: terrain.tif: {meaning}"));
         assert_eq!(tip_cause("GeoTIFF: format error"), "GeoTIFF: format error");
+    }
+
+    /// The tools find an input layer by its name, case aside: a name two layers share would be read
+    /// as the first of them, whichever was picked, so the form runs nothing and says so (#6402).
+    #[test]
+    fn a_tool_form_runs_nothing_on_a_name_two_layers_share() {
+        let spec = |id: &str| rustgis_engine::analysis::tool(id).unwrap();
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        let other = app.session.map().layers.iter().find(|l| l.name != "Cities" && !l.is_raster()).map(|l| (l.id, l.name.clone()));
+        let (other, name) = other.unwrap();
+        app.session.run("layer.rename", &json!({"layer": other, "name": "cities"})).unwrap();
+        let layers = app.session.map().layers.len();
+        for (tool, input, value) in [("buffer", "input", "Cities"), ("merge", "inputs", "Cities;cities")] {
+            let _ = app.run("ui.gp.open", json!({"tool": tool}));
+            app.gp.values.insert(input, value.into());
+            app.gp.values.insert("distance", "10".into());
+            app.gp.last = None;
+            launch_tool_form(&mut app, spec(tool), &ctx);
+            let said = vec!["More than one layer is named Cities: rename one first".to_string()];
+            assert_eq!(app.gp.last, Some((false, said)), "{tool}");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(app.gp.tool_run.is_none(), "{tool}");
+        }
+        assert_eq!(app.session.map().layers.len(), layers);
+        // So does a run from outside the form (Check again), whatever table the form holds.
+        app.gp.last = None;
+        app.gp.tables.insert("input", 3);
+        let mark = app.session.notice_mark();
+        run_tool_now(&mut app, "checkGeometry", json!({"input": "Cities", "selectedOnly": false}), &ctx);
+        app.gp.tables.clear();
+        let notices: Vec<_> = app.session.notices_since(mark).iter().map(|n| (n.text.clone(), n.error)).collect();
+        assert_eq!(notices, [("More than one layer is named Cities: rename one first".to_string(), true)]);
+        assert_eq!(app.gp.last, None);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(app.gp.tool_run.is_none());
+        // A table goes by its id, as text for a plugin's tool: layers named as that number don't refuse it.
+        let map = app.session.map();
+        let (params, tables) = (json!({"input": "Cities"}), HashMap::from([("input", 3)]));
+        assert!(check_tool_layers(map, spec("buffer"), &params, &HashMap::new()).is_err());
+        assert_eq!(check_tool_layers(map, spec("buffer"), &params, &tables), Ok(()));
+        // With a name of its own again the tool starts.
+        app.session.run("layer.rename", &json!({"layer": other, "name": name})).unwrap();
+        let _ = app.run("ui.gp.open", json!({"tool": "buffer"}));
+        app.gp.values.insert("input", "Cities".into());
+        app.gp.values.insert("distance", "10".into());
+        launch_tool_form(&mut app, spec("buffer"), &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(app.gp.tool_run.is_some(), "{:?}", app.gp.last);
     }
 
     /// A background tool that fails once another tool's form is open is said once: `gp.finish`

@@ -771,7 +771,10 @@ fn with(s: &mut Session, p: &Value, f: impl FnOnce(&mut RasterLayer, &Raster) ->
 /// read as its number; one that isn't a whole number (2.5, text that isn't a number, a bool) is
 /// refused as one out of range is, not drawn as the band below (#4221).
 pub(crate) fn band(p: &Value, k: &str, r: &Raster) -> Result<Option<usize>, String> {
-    let n = r.band_count();
+    band_in(p, k, r.band_count())
+}
+
+pub(super) fn band_in(p: &Value, k: &str, n: usize) -> Result<Option<usize>, String> {
     match (p.get(k).filter(|v| !v.is_null()), f(p, k)) {
         (None, _) => Ok(None),
         (Some(_), Some(v)) if v >= 1.0 && v <= n as f64 && v.fract() == 0.0 => Ok(Some(v as usize - 1)),

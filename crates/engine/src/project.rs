@@ -103,6 +103,9 @@ pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
 /// A saved `select.byAttributes` given a standalone table (`"table"`, #4602): an older reader would
 /// ignore it and select in a layer.
 pub(crate) const SELECT_TABLE: &str = "select-table";
+/// A saved Trace Network that reads the flow direction from a field (`flowField`, #4260): an older
+/// reader would ignore it and trace along the drawing order, possibly the opposite way.
+pub(crate) const TRACE_NETWORK_FLOW: &str = "trace-network-flow";
 /// A saved `edit.delete` given a standalone table (`"table"`, #6501): an older reader would ignore
 /// it and delete the selected features.
 pub(crate) const DELETE_TABLE_ROWS: &str = "delete-table-rows";

@@ -47,6 +47,8 @@ use raster_fixture::{dem_b64, dem_tiff_b64, odd_dem_tiff_b64, out_raster, two_cl
 
 #[path = "tests/checkpoints.rs"]
 mod checkpoints;
+#[path = "tests/compare_transforms.rs"]
+mod compare_transforms;
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
 
@@ -7000,7 +7002,7 @@ fn a_task_and_a_notebook_run_here_what_the_copy_cannot() {
     }
 }
 
-/// #4714: the pane's fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what
+/// #4714: the pane's fit and comparison are made ahead on a thread, as the Georeference pane's Apply is: what
 /// lands is what the command answers here, a Cancel stops it, and a wrong request is refused as it starts.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -7043,13 +7045,15 @@ fn a_fit_made_ahead_lands_what_the_command_answers_here() {
     let read = crate::cmd::reads::read_ahead(&mut s, "raster.gcpFit", &typo).unwrap().run(&Control::new()).unwrap();
     crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert_eq!(said(&s, mark), here);
-    // Compare All ignores the parameter, here and made ahead: it says nothing of it.
+    // The comparison reads it too (#6503): a typo is said once here, and once as the request starts when it is made ahead.
     let compare = json!({"points": points_of(map), "compare": true, "leaveOneOut": "ture"});
     let mark = s.notice_mark();
     s.run("raster.gcpFit", &compare).unwrap();
+    assert_eq!(said(&s, mark), 1, "said where the comparison is made here");
+    let mark = s.notice_mark();
     let read = crate::cmd::reads::read_ahead(&mut s, "raster.gcpFit", &compare).unwrap().run(&Control::new()).unwrap();
     crate::cmd::reads::read_land(&mut s, read).unwrap();
-    assert_eq!(said(&s, mark), 0, "a parameter the comparison ignores isn't said");
+    assert_eq!(said(&s, mark), 1, "said once as the comparison made ahead starts");
 }
 
 /// #5207: a control point file's text goes in and out of the table: the points come back as they went, a switched-off
@@ -31427,9 +31431,8 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         )]
     );
 
-    // 10. Legacy chain admission vs aggregate preflight: two plain `b1` bandMath steps (8 cells
-    // each) are admitted when each step fits (limit 12, aggregate 16), while a chain using `id`
-    // or independent explicit `input` steps past the limit is refused before step 1.
+    // 10. A linear chain of two 8-cell outputs fits in 12 samples even when it names an
+    // intermediate output. The aggregate preflight still refuses an 8-cell output at 7.
     struct ChainLimitGuard;
     impl Drop for ChainLimitGuard {
         fn drop(&mut self) {
@@ -31453,22 +31456,20 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         .unwrap();
     assert_eq!(pixels(&s, &res), vec![0.0, 0.0, 50.0, 100.0, 0.0, 0.0, 50.0, 100.0]);
 
-    let err = s
-        .run(
-            "raster.functionChain",
-            &json!({
-                "layer": "dem",
-                "steps": [
-                    {"function": "bandMath", "id": "a", "expression": "b1"},
-                    {"function": "bandMath", "expression": "b1"}
-                ],
-                "name": "named_refused"
-            }),
-        )
-        .unwrap_err();
-    assert!(err.contains("16") && err.contains("12") && err.contains("project or clip"), "{err}");
+    let named = json!({
+        "layer": "dem",
+        "steps": [
+            {"function": "bandMath", "id": "a", "expression": "b1"},
+            {"function": "bandMath", "expression": "b1"}
+        ],
+        "name": "named_admitted"
+    });
+    let result = s.run("raster.functionChain", &named).unwrap();
+    assert_eq!(pixels(&s, &result), pixels(&s, &res));
 
     crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(7)));
+    let err = s.run("raster.functionChain", &named).unwrap_err();
+    assert!(err.contains("8") && err.contains("7") && err.contains("project or clip"), "{err}");
     let err = s
         .run(
             "raster.functionChain",

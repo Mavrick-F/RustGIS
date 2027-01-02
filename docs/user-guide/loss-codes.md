@@ -170,6 +170,14 @@ A recording stopped while a tool started in it was still running, so the tool's 
 
 **What to do:** Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.
 
+### `dropped.setting` { #dropped.setting }
+
+A setting changed in the app wasn't saved with the preferences.
+
+**Where you see it:** starting or closing the app while its preferences can't be read, as when another program holds the file open: an arrangement of publication layouts or a relief preset saved meanwhile whose name is taken, or past the limit, once they are read; and changes to lists that still can't be read as the app closes.
+
+**What to do:** Make the change again. For an arrangement or relief preset, pick another name, or remove a saved one first.
+
 ### `dropped.source-details` { #dropped.source-details }
 
 Details of a saved data source were left out: ones this version doesn't support, when this session replaced its configuration, or ones given that can't be kept.
@@ -990,9 +998,9 @@ Changed means data is still there but was altered, such as cut short or rounded.
 
 A companion file was left behind and may no longer match the data written.
 
-**Where you see it:** overwriting a file that has companion files.
+**Where you see it:** overwriting a file that has companion files, or `stac.download` saving a raster beside an existing `.aux.xml` sidecar.
 
-**What to do:** Remove the named companion file before using the data in another program.
+**What to do:** When overwriting a file, remove the named companion file before using the data in another program. After `stac.download`, check whether the named `.aux.xml` belongs to the downloaded asset: remove it if it belonged to an earlier file, or keep it if it carries metadata for this download.
 
 ### `changed.repaired` { #changed.repaired }
 
@@ -1759,8 +1767,8 @@ A Shapefile's `.shx` index couldn't be read or isn't one, so RustGIS paired its 
 
 ### `assumed.travel-direction` { #assumed.travel-direction }
 
-A line's one-way value was not understood, so RustGIS took the line as open both ways.
+A line's one-way value or flow direction was not understood, so RustGIS took the line as open both ways.
 
-**Where you see it:** Service Area and OD Cost Matrix with a One-Way Field containing values RustGIS does not recognize.
+**Where you see it:** Service Area and OD Cost Matrix with a One-Way Field containing values RustGIS does not recognize, and Trace Network with lines whose Flow Field is empty or doesn't give a known direction.
 
-**What to do:** Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed).
+**What to do:** Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed). In Trace Network, fill in empty values, list other codes in Flow Values, or set Unknown Flow to left out.

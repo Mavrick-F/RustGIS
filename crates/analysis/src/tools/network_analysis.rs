@@ -2220,6 +2220,144 @@ mod tests {
         assert!(r.losses.iter().any(|m| m.code == rustgis_data::loss::LossCode::DroppedFeature && m.text.contains("1 feature(s)")));
     }
 
+    /// Three lines in a row: the first drawn with the flow, the second against it, and the third
+    /// with a direction that isn't known.
+    fn pipes(values: [Value; 3]) -> Dataset {
+        let mut ds = Dataset::new("pipes", GeometryType::Polyline, vec![Field::new("flow", FieldType::Text)]);
+        for (line, value) in [[c(0., 0.), c(0.01, 0.)], [c(0.02, 0.), c(0.01, 0.)], [c(0.02, 0.), c(0.03, 0.)]].into_iter().zip(values) {
+            ds.push(Some(Geometry::Line(vec![line.to_vec()])), vec![value]);
+        }
+        ds
+    }
+
+    /// The rows a trace from `x` selects, its notices and its losses.
+    fn traced(pipes: Dataset, x: f64, more: Json) -> Result<(Vec<usize>, Vec<String>, Vec<rustgis_data::loss::LossMessage>), String> {
+        let inputs = map(vec![pipes, points("start", &[Some(c(x, 0.))])]);
+        let mut p = json!({"network": "pipes", "starts": "start", "result": "selection"});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let r = crate::run("traceNetwork", &inputs, &p)?;
+        let Output::Selection { rows, .. } = r.output else { panic!("expected selection") };
+        Ok((rows, r.messages, r.losses))
+    }
+
+    #[test]
+    fn trace_network_reads_the_flow_direction_from_a_field() {
+        let codes = || pipes([Value::Int(1), Value::Int(2), Value::Int(0)]);
+        let listed = "1=with; 2 = Against, 0=unknown";
+        let all = vec![0, 1, 2];
+        for (x, more, rows) in [
+            (0., json!({}), vec![0]),
+            (0., json!({"flowField": "flow", "flowValues": listed}), all.clone()),
+            (0., json!({"flowField": "flow", "flowValues": listed, "unknownFlow": "left out"}), vec![0, 1]),
+            // From the middle of the line drawn against the flow.
+            (0.015, json!({"flowField": "flow", "flowValues": listed, "unknownFlow": "left out"}), vec![1]),
+            (0.015, json!({"flowField": "flow", "flowValues": listed, "unknownFlow": "left out", "direction": "upstream"}), vec![0, 1]),
+            (0.02, json!({"flowField": "flow", "flowValues": listed, "unknownFlow": "left out", "direction": "upstream"}), vec![0, 1]),
+            (0.03, json!({"flowField": "flow", "flowValues": listed, "direction": "upstream"}), all.clone()),
+            (0.025, json!({"flowField": "flow", "flowValues": listed, "unknownFlow": "left out"}), vec![]),
+            (0., json!({"flowField": "flow", "flowValues": "1=against"}), vec![]),
+            (0.01, json!({"flowField": "flow", "flowValues": "1=both, 2=with, 0=with"}), vec![0]),
+        ] {
+            assert_eq!(traced(codes(), x, more.clone()).unwrap().0, rows, "from {x}: {more}");
+        }
+    }
+
+    #[test]
+    fn trace_network_counts_the_lines_of_unknown_flow() {
+        use rustgis_data::loss::LossCode;
+        let text = |t: &str| Value::Text(t.into());
+        let said = |values, more: Json| {
+            let mut p = json!({"flowField": "flow"});
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let (rows, notes, losses) = traced(pipes(values), 0., p).unwrap();
+            (rows, notes.into_iter().filter(|n| n.contains("flow")).collect::<Vec<_>>(), losses)
+        };
+        // Without a list, the words of road data; N closes a road, and says nothing of a flow.
+        for unknown in [Value::Null, text(" "), text("?"), text("N"), Value::Int(2)] {
+            let (rows, notes, losses) = said([text("FT"), text("-1"), unknown.clone()], json!({}));
+            assert_eq!((rows, notes), (vec![0, 1, 2], vec![]), "{unknown:?}");
+            let [loss] = &losses[..] else { panic!("{losses:?}") };
+            assert_eq!(loss.code, LossCode::AssumedTravelDirection);
+            assert_eq!(
+                loss.text,
+                "Trace Network: 1 line(s) of 'pipes' have no known flow direction in 'flow', and are taken as open both ways"
+            );
+            let (rows, notes, losses) = said([text("FT"), text("-1"), unknown], json!({"unknownFlow": "left out"}));
+            assert_eq!(rows, [0, 1]);
+            assert_eq!(notes, ["Trace Network: 1 line(s) of 'pipes' have no known flow direction in 'flow', and are left out"]);
+            assert!(losses.is_empty());
+        }
+        // A line of several segments counts once.
+        let mut bent = pipes([text("FT"), text("TF"), Value::Null]);
+        bent.push(
+            Some(Geometry::Line(vec![vec![c(0.03, 0.), c(0.04, 0.), c(0.04, 0.01)], vec![c(0.04, 0.01), c(0.05, 0.01)]])),
+            vec![Value::Null],
+        );
+        let (rows, _, losses) = traced(bent, 0., json!({"flowField": "flow"})).unwrap();
+        assert_eq!(rows, [0, 1, 2, 3]);
+        assert!(losses[0].text.contains(": 2 line(s)"), "{losses:?}");
+        // Nothing to say when every line has a direction, or when the trace doesn't use it.
+        let known = || [text("01"), text("2"), text("B")];
+        let list = json!({"flowValues": "01=with,1=against,2=against,b=both"});
+        assert_eq!(said(known(), list), (vec![0, 1, 2], vec![], vec![]));
+        // Text that only equals a listed code as a number isn't that code; a number is.
+        let list = json!({"flowValues": "01=with,2=against,3=with", "unknownFlow": "left out"});
+        assert_eq!(said([text("01"), text("2"), text("3")], list.clone()).0, [0, 1, 2]);
+        assert_eq!(said([text("01"), text("2.0"), text("3")], list.clone()).0, [0]);
+        assert_eq!(said([Value::Int(1), Value::Float(2.0), Value::Int(3)], list).0, [0, 1, 2]);
+        let (rows, notes, losses) = said([Value::Null, Value::Null, Value::Null], json!({"direction": "connected"}));
+        assert_eq!(rows, [0, 1, 2]);
+        assert_eq!(notes, ["Trace Network: a connected trace goes both ways, so the flow in 'flow' wasn't used"]);
+        assert!(losses.is_empty());
+    }
+
+    /// Whole numbers past 2^53 share an `f64` with their neighbours, and are still other codes.
+    #[test]
+    fn trace_network_tells_large_whole_codes_apart() {
+        let large = 9_007_199_254_740_992;
+        let flow = |more: Json| {
+            let mut ds = pipes([Value::Int(large), Value::Int(large + 1), Value::Int(1)]);
+            ds.fields[0].ty = FieldType::Integer;
+            traced(ds, 0., more)
+        };
+        let listed = format!("{large}=both, 1.0=with");
+        let (rows, notes, _) = flow(json!({"flowField": "flow", "flowValues": listed, "unknownFlow": "left out"})).unwrap();
+        assert_eq!(rows, [0]);
+        assert_eq!(notes[1..], ["Trace Network: 1 line(s) of 'pipes' have no known flow direction in 'flow', and are left out"]);
+        // Nor are two of them one code listed twice.
+        let both = format!("{large}=with, {}=against, 1=with", large + 1);
+        assert_eq!(flow(json!({"flowField": "flow", "flowValues": both})).unwrap().0, [0, 1, 2]);
+    }
+
+    #[test]
+    fn trace_network_refuses_a_flow_it_cannot_read() {
+        let all = || pipes([Value::Int(1), Value::Int(2), Value::Int(0)]);
+        let listed = |n: usize| (1..=n).map(|i| format!("{i}=with")).collect::<Vec<_>>().join(",");
+        assert!(traced(all(), 0., json!({"flowField": "flow", "flowValues": listed(200)})).is_ok());
+        for (more, why) in [
+            (json!({"flowField": "nope"}), "no field named 'nope'"),
+            (json!({"flowValues": "1=with"}), "Flow Values needs a Flow Field"),
+            (json!({"unknownFlow": "left out"}), "Unknown Flow needs a Flow Field"),
+            (json!({"flowField": "flow", "flowValues": listed(201)}), "Flow Values takes at most 200 entries"),
+            (json!({"flowValues": {"1": "with"}}), "Flow Values must be text"),
+            (json!({"flowField": "flow", "flowValues": {"1": "with", "2": "against"}}), "Flow Values must be text"),
+            (json!({"flowField": "flow", "flowValues": "1"}), "entries such as 1=with, not '1'"),
+            (json!({"flowField": "flow", "flowValues": "=with"}), "entries such as 1=with, not '=with'"),
+            (json!({"flowField": "flow", "flowValues": "1=down"}), "reads with, against, both and unknown, not '1=down'"),
+            (json!({"flowField": "flow", "flowValues": "a=with, A=against"}), "lists 'A' more than once"),
+        ] {
+            let error = traced(all(), 0., more.clone()).map(|_| ()).unwrap_err();
+            assert!(error.contains(why), "{more}: {error}");
+        }
+        // Equal numbers are one value in a numeric field, and can be two codes in text.
+        let twice = json!({"flowField": "flow", "flowValues": "1=with, 1.0=against"});
+        let mut numbers = all();
+        numbers.fields[0].ty = FieldType::Integer;
+        assert!(traced(numbers, 0., twice.clone()).unwrap_err().contains("lists the number 1.0 more than once"));
+        assert!(traced(all(), 0., twice).is_ok());
+        assert_eq!(traced(all(), 0., json!({"flowField": " ", "flowValues": "", "unknownFlow": null})).unwrap().0, [0]);
+    }
+
     #[test]
     fn trace_network_ignores_a_distant_barrier_with_a_notice() {
         let inputs = map(vec![roads(), points("start", &[Some(c(0.01, 0.))]), points("stop", &[Some(c(30., 30.))])]);
