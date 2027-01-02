@@ -549,6 +549,24 @@ fn arcgis_fields_alias_hidden_and_format() {
 }
 
 #[test]
+fn arcgis_annotation_only_keeps_the_reason_it_could_not_open() {
+    let f = Folder::new("annotation-only");
+    let mut annotation = layer();
+    annotation["type"] = json!("CIMAnnotationLayer");
+    let mut s = new_session(Project::default());
+    let maps = s.project.maps.len();
+    let out = s.run(ID, &params(&f, annotation.clone())).unwrap_err();
+    assert!(out.contains("annotation needs a named File Geodatabase feature class"), "{out}");
+    annotation["featureTable"]["dataConnection"] = json!({
+        "type":"CIMStandardDataConnection", "workspaceFactory":"FileGDB",
+        "workspaceConnectionString":"DATABASE=missing.gdb", "dataset":"Base_Anno"
+    });
+    let out = s.run(ID, &params(&f, annotation)).unwrap_err();
+    assert!(out.contains("error.file-not-found"), "{out}");
+    assert_eq!(s.project.maps.len(), maps);
+}
+
+#[test]
 fn arcgis_unused_settings_and_omitted_layers() {
     let f = Folder::new("omissions");
     let mut l = layer();

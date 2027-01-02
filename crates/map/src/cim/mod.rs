@@ -238,7 +238,8 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
             };
             let name = v.get("name").text();
             c.name = if name.is_empty() { id.chars().take(100).collect() } else { name.into() };
-            let checked = v.get("visibility").enabled();
+            let visibility = v.get("visibility");
+            let checked = if v.kind() == "CIMAnnotationLayer" { visibility.is_true() } else { visibility.enabled() };
             let visible = shown && checked;
             let transparency = v.get("transparency");
             let transparency = match transparency.num() {
@@ -404,10 +405,25 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
         }
         check()?;
         if project.layers.is_empty() {
-            return Err("No feature layers in this ArcGIS Pro document".into());
+            return Err(no_layers_error(c.report));
         }
         Ok(project)
     })
+}
+
+/// Keep a bounded set of source refusals when there is no imported map to carry the report.
+pub fn no_layers_error(report: &Report) -> String {
+    let mut reasons = report.notes.iter().filter(|note| note.loss == Some(LossCode::DroppedArcgisLayer));
+    let mut error = "No ArcGIS Pro layer could be opened".to_string();
+    if let Some(note) = reasons.next() {
+        error.push_str(". ");
+        error.push_str(&note.text.chars().take(180).collect::<String>());
+        for note in reasons.take(2) {
+            error.push_str(". ");
+            error.push_str(&note.text.chars().take(180).collect::<String>());
+        }
+    }
+    error
 }
 
 // CIMVectorLayers, CIMFieldDescription. Like edit.fieldAlias, retain

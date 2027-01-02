@@ -472,7 +472,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
     if arcgis {
         super::arcgis_pro::notify(s, &report);
         if added.is_empty() && tables_imported == 0 {
-            return Err("No ArcGIS Pro layer could be opened".into());
+            return Err(rustgis_map::cim::no_layers_error(&report));
         }
     } else if !report.notes.is_empty() {
         let left = report.notes.iter().filter(|n| n.kind == NoteKind::Skipped).count();

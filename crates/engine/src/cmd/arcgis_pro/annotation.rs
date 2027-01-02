@@ -4,7 +4,10 @@ use rustgis_map::qgis::{ProjectLayer, Report};
 
 #[cfg(not(target_arch = "wasm32"))]
 use {
-    rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value, ValueRef, loss::LossCode},
+    rustgis_data::{
+        Dataset, Field, FieldType, Geometry, GeometryType, Value, ValueRef,
+        loss::{LossCode, LossKind, Note},
+    },
     rustgis_map::{LabelPlacement, Labeling, Renderer, Rgba, Symbol, qgis::NoteKind},
     std::{borrow::Cow, collections::BTreeSet, path::Path},
 };
@@ -32,10 +35,7 @@ pub(in crate::cmd) fn add(s: &mut Session, layer: &ProjectLayer, report: &mut Re
         return Err("Could not read the File Geodatabase annotation feature class".into());
     };
     for note in read.notes.into_iter().chain(read_report.messages.iter().cloned()) {
-        if let Some(code) = note.loss {
-            let count = note.tally.as_ref().and_then(|t| t.count).and_then(|n| usize::try_from(n).ok()).unwrap_or(1);
-            report.lost_notified_count(&layer.name, NoteKind::Skipped, code, note.text.as_str(), count);
-        }
+        record_source_loss(report, &layer.name, &note);
         s.say(note);
     }
     let dataset = points(source, &layer.name, &layer.style.hidden_annotation_classes, report)?;
@@ -59,6 +59,19 @@ pub(in crate::cmd) fn add(s: &mut Session, layer: &ProjectLayer, report: &mut Re
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn record_source_loss(report: &mut Report, layer: &str, note: &Note) {
+    if let Some(code) = note.loss {
+        // The import report has two dispositions: data left out, and data kept with a change.
+        let kind = match code.spec().kind {
+            LossKind::Dropped => NoteKind::Skipped,
+            LossKind::Approximated | LossKind::Changed | LossKind::Assumed => NoteKind::Approximated,
+        };
+        let count = note.tally.as_ref().and_then(|t| t.count).and_then(|n| usize::try_from(n).ok()).unwrap_or(1);
+        report.lost_notified_count(layer, kind, code, note.text.as_str(), count);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn points(source: &Dataset, name: &str, hidden: &BTreeSet<u32>, report: &mut Report) -> Result<Dataset, String> {
     let text = source.field_index("TextString").ok_or("Annotation has no readable text field")?;
     let status = source.field_index("Status").ok_or("Annotation has no placement status field")?;
@@ -68,7 +81,7 @@ fn points(source: &Dataset, name: &str, hidden: &BTreeSet<u32>, report: &mut Rep
         Some(source.field_index("AnnotationClassID").ok_or("Annotation has hidden classes but no readable annotation class field")?)
     };
     let angle = source.field_index("Angle");
-    let points = source.field_index("FontSize");
+    let font_size = source.field_index("FontSize");
     let fields = vec![Field::new("text", FieldType::Text), Field::new("angle", FieldType::Double), Field::new("points", FieldType::Double)];
     let mut dataset = Dataset::new(name, GeometryType::Point, fields);
     // The source reader bounds its own table. While we hold it, also bound the compact result
@@ -111,7 +124,7 @@ fn points(source: &Dataset, name: &str, hidden: &BTreeSet<u32>, report: &mut Rep
         // File Geodatabase angles run counterclockwise from east, as checked against the
         // straight footprints in Ex13. RustGIS label expressions use clockwise degrees.
         let angle = angle.and_then(|field| source.value(index, field).as_f64()).filter(|v| v.is_finite()).map(|v| -v);
-        let points = points.and_then(|field| source.value(index, field).as_f64()).filter(|v| v.is_finite() && *v > 0.);
+        let points = font_size.and_then(|field| source.value(index, field).as_f64()).filter(|v| v.is_finite() && *v > 0.);
         dataset.push_next(
             Some(Geometry::Point(bounds.center())),
             vec![Value::Text(label.into_owned()), angle.map_or(Value::Null, Value::Float), points.map_or(Value::Null, Value::Float)],
@@ -209,6 +222,17 @@ mod tests {
     use rustgis_geom::Coord;
 
     #[test]
+    fn arcgis_annotation_keeps_source_approximations_distinct_from_omissions() {
+        let mut report = Report::default();
+        record_source_loss(&mut report, "Towns", &Note::loss(LossCode::ApproximatedCurve, "curves drawn straight"));
+        record_source_loss(&mut report, "Towns", &Note::loss(LossCode::DroppedFeature, "unreadable record"));
+        assert_eq!(report.notes[0].kind, NoteKind::Approximated);
+        assert_eq!(report.notes[1].kind, NoteKind::Skipped);
+        assert_eq!(report.unnotified_count(0), 0);
+        assert_eq!(report.unnotified_count(1), 0);
+    }
+
+    #[test]
     fn arcgis_annotation_strips_formatting_but_keeps_literal_text() {
         assert_eq!(plain_text("<BOL>Main &amp; <ITA>First</ITA> &lt; 2</BOL>"), "Main & First < 2");
         assert_eq!(plain_text("a < b &amp; <unknown>"), "a < b &amp; <unknown>");
@@ -224,7 +248,6 @@ mod tests {
                 "type": "CIMAnnotationLayer",
                 "name": "Street names",
                 "uRI": "CIMPATH=map/anno.json",
-                "visibility": false,
                 "minScale": 12_000,
                 "refreshRate": -1,
                 "barrierWeight": "High",
@@ -253,6 +276,7 @@ mod tests {
         };
         assert_eq!(layer.kind, "arcgis-annotation");
         assert!(!layer.visible);
+        assert!(!layer.checked);
         assert_eq!(layer.style.min_scale, Some(Some(12_000.)));
         assert_eq!(layer.style.hidden_annotation_classes, BTreeSet::from([2, 4]));
         assert!(parsed.report.notes.iter().any(|n| n.text == "annotation class scale limit" && n.count == 1));
