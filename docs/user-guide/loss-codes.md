@@ -1001,6 +1001,14 @@ is removed.
 
 **What to do:** Check what the notice names, and correct it in the file or set it again.
 
+### `changed.feature-ids` { #changed.feature-ids }
+
+Features were numbered from 1, as their own ids were the values of a field left out of the files.
+
+**Where you see it:** sharing a web layer (`share.webLayer`, `share.replaceWebLayer`) without the key field of a layer, such as a MySQL table's.
+
+**What to do:** Share the field the notice names too, to keep the features' own ids.
+
 ### `changed.csv-guard` { #changed.csv-guard }
 
 CSV text was prefixed with an apostrophe to protect against spreadsheet formula execution.

@@ -378,7 +378,7 @@ pub fn commands() -> Vec<C> {
                     if i.remote.is_some() {
                         v["published"] = json!(i.published());
                     }
-                    if let Some(fields) = s.shared_fields.listed(&i.path).filter(|_| i.this_session) {
+                    if let Some(fields) = s.shared_fields.listed(&i.path, &i.kind).filter(|_| i.this_session) {
                         v["fields"] = fields;
                     }
                     v
@@ -570,7 +570,17 @@ fn share_bytes_inner(
             }
             let mut unplaced = Unplaced::default();
             let mut limited = 0usize;
-            let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, (feature_limit, fields.as_ref()))?;
+            let keys = fields.as_ref().map_or(Ok(Vec::new()), |f| fields::ids_left_out(&l, f))?;
+            let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, (feature_limit, fields.as_ref(), !keys.is_empty()))?;
+            if !keys.is_empty() {
+                let text = format!(
+                    "{}: its {} feature(s) are numbered from 1 in the web layer, as their ids were the values of {}, which it leaves out",
+                    l.name,
+                    l.dataset.features.len(),
+                    keys.join(", ")
+                );
+                s.notify_loss(LossCode::ChangedFeatureIds, text.into());
+            }
             unplaced.say(s, "The web layer");
             let masked = masked_layers(s.map(), [&l]);
             say_unmasked(s, "the web layer", &masked);
@@ -2335,21 +2345,20 @@ fn ogc_entries(parts: &mut Parts<'_>, title: &str, layers: &[&Dataset], numbered
     parts.push("collections.json".into(), serde_json::to_vec_pretty(&json!({"collections": cols})).map_err(|e| e.to_string())?)
 }
 
-/// A web layer: the layer as an OGC API Features collection, its style, and a viewer page.
+/// A web layer: the layer as an OGC API Features collection, its style, and a viewer page. Its
+/// features are `numbered` in place of their ids where those give away a field left out.
 fn web_layer_zip(
     s: &Session,
     l: &Layer,
     unplaced: &mut Unplaced,
     limited: &mut usize,
     out: Output<'_>,
-    (feature_limit, fields): (usize, Option<&Fields>),
+    (feature_limit, fields, numbered): (usize, Option<&Fields>, bool),
 ) -> Result<Vec<u8>, String> {
     let mut parts = out.parts();
     // The page draws by the whole layer; the data and the style have only the fields kept.
     let kept = fields.map(|f| fields::kept(l, f).0);
     let data = kept.as_ref().unwrap_or(l);
-    // A feature's id can be the value of a field left out.
-    let numbered = data.dataset.fields.len() < l.dataset.fields.len();
     ogc_entries(&mut parts, &l.name, &[&data.dataset], numbered, unplaced)?;
     parts.make("style.json".into(), |w| serde_json::to_writer_pretty(w, &web_style(data)).map_err(|e| e.to_string()))?;
     let src = safe(&l.name);

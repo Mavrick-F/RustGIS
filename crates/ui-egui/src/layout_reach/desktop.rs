@@ -252,7 +252,11 @@ fn surfaces() -> Vec<Surface> {
             Some(service) => Surface::new(format!("dialog {name}"), commands, move |a, _| {
                 a.ui.right == Some(RightPane::WebData) && a.ui.web_data == service
             }),
-            None => Surface::new(format!("dialog {name}"), commands, move |a, _| a.dialogs.open == Some(*name)),
+            None => Surface::new(format!("dialog {name}"), commands, move |a, _| {
+                // The two that share fields have some to tick.
+                let ticks = a.dialogs.share_fields.as_ref().is_none_or(|f| f.fields.layers.iter().any(|l| !l.fields.is_empty()));
+                a.dialogs.open == Some(*name) && ticks
+            }),
         });
     }
     // Export Features' rows for a PostGIS table, with no database connected.
@@ -646,7 +650,8 @@ fn app(surface: &str) -> RustGisApp {
     // Drawing the map is half the time, and no control is in it. Infographics reads the layers shown.
     if surface != format!("pane {:?}", RightPane::Infographics) {
         for layer in &mut app.session.map_mut().layers {
-            layer.visible = false;
+            // Share Web Map asks about the layers shown.
+            layer.visible = surface == "dialog shareWebMap" && layer.name == "Cities";
         }
         app.session.map_mut().basemap = Default::default();
     } else {

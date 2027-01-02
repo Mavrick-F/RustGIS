@@ -139,6 +139,20 @@ fn shared(path: &std::path::Path) -> Value {
     attributes(&std::fs::read_to_string(path).unwrap())
 }
 
+/// The same of each file of a web layer that has its features: the collection's items, the GeoJSON
+/// and the page.
+fn in_web_layer(path: &std::path::Path) -> Vec<Value> {
+    let files = rustgis_data::zip::read(&std::fs::read(path).unwrap()).unwrap();
+    let of = |(name, bytes): &(String, Vec<u8>)| {
+        let text = std::str::from_utf8(bytes).unwrap();
+        if name.ends_with(".html") {
+            return Some(attributes(text)["Sites"].clone());
+        }
+        Some(serde_json::from_str::<Value>(text).ok()?.get("features")?[0]["properties"].clone())
+    };
+    files.iter().filter_map(of).collect()
+}
+
 #[test]
 fn a_shared_web_map_holds_only_the_fields_chosen() {
     let mut s = new_session(Project::default());
@@ -205,6 +219,11 @@ fn updating_a_share_never_adds_fields_nobody_chose() {
         refused(&mut s, json!({}));
         let given = if share == "share.webMap" { json!([]) } else { json!(["note"]) };
         s.run(save, &json!({"fields": given})).unwrap();
+        if share == "share.webMap" {
+            assert_eq!(shared(&out), json!({"Sites": {"note": "private", "Name": "private"}}));
+        } else {
+            assert_eq!(in_web_layer(&out), vec![json!({"note": "private"}); 3]);
+        }
     }
 }
 
@@ -248,11 +267,33 @@ fn a_web_layers_feature_ids_dont_give_away_a_key_left_out() {
     s.map_mut().add_dataset(ds);
     let dir = Dir::new("web-layer-key");
     let out = dir.0.join("layer.zip");
-    for (fields, holding) in [(Value::Null, 3), (json!(["name", "note"]), 0)] {
+    // Only a share without the key has its features numbered, and says so.
+    for (fields, holding, numbered) in
+        [(Value::Null, 3, false), (json!(["name", "key"]), 3, false), (json!(["key"]), 3, false), (json!(["name", "note"]), 0, true)]
+    {
+        let mark = s.notice_mark();
         s.run("share.webLayer", &json!({"layer": "Sites", "path": &out, "fields": fields})).unwrap();
+        let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ChangedFeatureIds)).collect();
+        assert_eq!(said.len(), usize::from(numbered), "{said:?}");
+        assert!(said.iter().all(|n| n.text.contains("1 feature(s)") && n.text.contains("the values of key")));
         let files = rustgis_data::zip::read(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(files.iter().filter(|(_, b)| String::from_utf8_lossy(b).contains("987654")).count(), holding);
     }
+}
+
+/// On a disk that ignores case, as a Mac's or Windows', both names are one file.
+#[test]
+fn a_path_in_another_case_is_the_same_file_where_the_disk_says_so() {
+    let mut s = new_session(Project::default());
+    s.map_mut().add_dataset(places("Sites", "private"));
+    let dir = Dir::new("web-map-fields-case");
+    let (upper, lower) = (dir.0.join("Map.html"), dir.0.join("map.html"));
+    s.run("share.webMap", &json!({"path": &upper})).unwrap();
+    let one_file = lower.exists();
+    s.run("share.webMap", &json!({"path": &lower, "fields": [{"layer": "Sites", "fields": ["name"]}]})).unwrap();
+    let first = s.project.shared[0].id;
+    s.run("share.saveWebMap", &json!({"item": first})).unwrap();
+    assert_eq!(shared(&upper)["Sites"].get("note").is_none(), one_file);
 }
 
 #[cfg(unix)]
@@ -269,6 +310,35 @@ fn a_share_through_a_linked_folder_is_the_same_file() {
     let first = s.project.shared[0].id;
     s.run("share.saveWebMap", &json!({"item": first})).unwrap();
     assert_eq!(shared(&out("real")), json!({"Sites": {"name": "Sites one"}}));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_share_through_a_link_to_a_deleted_file_leaves_the_same_fields_out() {
+    let mut s = new_session(Project::default());
+    s.map_mut().add_dataset(places("Sites", "private"));
+    let dir = Dir::new("web-map-fields-file-link");
+    let (real, alias) = (dir.0.join("real.html"), dir.0.join("alias.html"));
+    std::os::unix::fs::symlink("real.html", &alias).unwrap();
+    s.run("share.webMap", &json!({"path": &alias, "fields": [{"layer": "Sites", "fields": ["name"]}]})).unwrap();
+    std::fs::remove_file(&real).unwrap();
+    s.run("share.saveWebMap", &json!({})).unwrap();
+    assert_eq!(shared(&real), json!({"Sites": {"name": "Sites one"}}));
+}
+
+#[test]
+fn another_kind_of_share_at_the_same_path_lists_no_fields() {
+    let mut s = new_session(Project::default());
+    s.map_mut().add_dataset(places("Sites", "private"));
+    let dir = Dir::new("share-fields-other-kind");
+    let out = dir.0.join("sites.zip");
+    let listed = |s: &mut Session| s.run("share.jobs", &json!({})).unwrap()["items"][0].get("fields").cloned();
+    s.run("share.webLayer", &json!({"layer": "Sites", "path": &out, "fields": ["name"]})).unwrap();
+    assert_eq!(listed(&mut s), Some(json!(["name"])));
+    let item = s.project.shared[0].id;
+    s.run("share.removeItem", &json!({"item": item})).unwrap();
+    s.run("share.geodataService", &json!({"path": &out})).unwrap();
+    assert_eq!(listed(&mut s), None);
 }
 
 #[test]
@@ -346,8 +416,8 @@ fn fields_named_alike_are_chosen_one_by_one() {
         for (name, bytes) in &files {
             let text = String::from_utf8_lossy(bytes);
             assert!(!text.contains(other), "{name}");
-            assert!(!text.contains(value) || text.contains(&format!("\"{field}\":")), "{name}");
         }
+        assert_eq!(in_web_layer(&zip), vec![json!({field: value}); 3]);
     }
 }
 

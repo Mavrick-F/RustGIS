@@ -247,11 +247,13 @@ pub(crate) struct Written {
 }
 
 /// One key for a file, however its path is written: by its name on the disk where it exists, as
-/// `Map.html` and `map.html` can be one file, and a folder can be a link to another.
+/// `Map.html` and `map.html` can be one file, and a folder can be a link to another. A link to a
+/// file is that file, there or not, as a write puts it there.
 fn key(path: &str) -> PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let path = Path::new(path);
+        let target = rustgis_data::io::link_target(Path::new(path));
+        let path = target.as_deref().unwrap_or(Path::new(path));
         let on_disk = std::fs::canonicalize(path).ok().or_else(|| super::canonical_parent_key(path));
         on_disk.unwrap_or_else(|| super::upload_lock_key(path))
     }
@@ -290,9 +292,16 @@ impl Written {
         held.max_by_key(|(n, _)| **n).map(|(_, l)| l)
     }
 
-    /// The fields of the layers that the file at `path` leaves some out of, as `share.jobs` lists them.
-    pub(super) fn listed(&self, path: &str) -> Option<Value> {
-        self.at(path).filter(|(_, f)| !f.whole()).map(|(_, f)| f.given_for_map())
+    /// The fields of the layers that the file at `path` leaves some out of, as the command that
+    /// shares its `kind` takes them; `None` for a kind that takes none, whose file has since replaced
+    /// one that did.
+    pub(super) fn listed(&self, path: &str, kind: &str) -> Option<Value> {
+        let given = match kind {
+            "webMap" => Fields::given_for_map,
+            "webLayer" => Fields::given_for_layer,
+            _ => return None,
+        };
+        self.at(path).filter(|(_, f)| !f.whole()).map(|(_, f)| given(f))
     }
 }
 
@@ -377,6 +386,28 @@ pub(super) fn kept(l: &Layer, fields: &Fields) -> (Layer, Vec<String>) {
         lost.push(format!("its labels by {}", label.field));
     }
     (out, lost)
+}
+
+/// The fields left out of `l` whose values are its features' ids, as a database's key is: most of
+/// them, as some may have been edited since, while a count or class is some row's id by chance.
+pub(super) fn ids_left_out(l: &Layer, fields: &Fields) -> Result<Vec<String>, String> {
+    let Some(ticks) = fields.layer(l.id).filter(|f| !f.whole()) else { return Ok(Vec::new()) };
+    let mut keys = Vec::new();
+    for (i, tick) in ticks.fields.iter().enumerate().filter(|(_, f)| !f.on) {
+        let (mut given, mut same) = (0usize, 0usize);
+        for (row, f) in l.dataset.features.rows().enumerate() {
+            if row % 4096 == 0 {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            let value = f.value(i);
+            given += usize::from(!value.is_null());
+            same += usize::from(value.as_f64() == Some(f.id() as f64));
+        }
+        if same * 2 > given {
+            keys.push(tick.name.clone());
+        }
+    }
+    Ok(keys)
 }
 
 /// Says what leaving fields out of `kind`, shared with `p`, did to its style, and which of them

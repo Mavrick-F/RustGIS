@@ -82,11 +82,16 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) -> bool {
         ui.label(tl!("Choose the attributes people see when they click a feature. The ones you untick aren't in the page at all."));
     }
     let open = form.fields.layers.len() == 1;
+    // What is ticked while its file is picked isn't what that file gets.
+    let picking = app.dialogs.export_picking;
     egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
         for l in form.fields.layers.iter_mut().filter(|l| gone.is_none() && !l.fields.is_empty()) {
             let (kept, total) = (l.fields.iter().filter(|f| f.on).count().to_string(), l.fields.len().to_string());
             let title = i18n::fmt("{layer}: {kept} of {total} attributes", &[("layer", &l.name), ("kept", &kept), ("total", &total)]);
             egui::CollapsingHeader::new(title).id_salt(("share_fields", l.layer)).default_open(open).show(ui, |ui| {
+                if picking {
+                    ui.disable();
+                }
                 ui.horizontal(|ui| {
                     for (label, on) in [(tl!("All"), true), (tl!("None"), false)] {
                         if ui.small_button(label).clicked() {
@@ -112,7 +117,7 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) -> bool {
     app.dialogs.share_fields = Some(form);
     let web = app.services.download.is_some();
     let (mut started, mut offered) = (false, false);
-    let can = gone.is_none() && !app.dialogs.export_picking;
+    let can = gone.is_none() && !picking;
     let done = crate::dialogs::buttons_enabled(app, ui, if web { "Download" } else { "Share…" }, can, |app| {
         app.dialogs.error = None;
         let answer = app.run("ui.share", params.take())?;
@@ -198,7 +203,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the background share
             }
             assert_eq!(h.state().dialogs.open, None);
-            let listed = h.state_mut().run("share.jobs", json!({})).unwrap()["items"][0]["fields"][0]["fields"].clone();
+            let listed = h.state_mut().run("share.jobs", json!({})).unwrap()["items"][0]["fields"].clone();
+            let listed = if kind == "webMap" { listed[0]["fields"].clone() } else { listed };
             let kept: Vec<&String> = names.iter().filter(|n| **n != names[1]).collect();
             assert_eq!(listed, json!(kept), "{kind}");
 
@@ -207,6 +213,34 @@ mod tests {
             h.run_steps(4);
             assert_eq!(ticked(&h).iter().collect::<Vec<_>>(), kept);
         }
+    }
+
+    #[test]
+    fn ticks_hold_while_the_file_is_picked() {
+        let mut h = opened("webMap");
+        let all = cities(&h);
+        for picking in [true, false] {
+            h.state_mut().dialogs.export_picking = picking;
+            h.run_steps(2);
+            untick(&mut h, &all[1]);
+            assert_eq!(ticked(&h) == all, picking);
+            press(&mut h, "None");
+            assert_eq!(ticked(&h).is_empty(), !picking);
+        }
+    }
+
+    #[test]
+    fn a_dialog_that_cant_open_leaves_the_one_that_is() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::RasterLayer;
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let dem = Raster::new("dem", 1, 1, vec![vec![1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        app.session.active_layer = Some(app.session.map_mut().add_raster("dem", RasterLayer::from_path(dem, "dem.tif")));
+        app.run("ui.dialog", json!({"name": "bookmark"})).unwrap();
+        app.dialogs.text = "Draft".into();
+        assert!(app.run("ui.share", json!({"kind": "webLayer"})).unwrap_err().contains("not rasters"));
+        assert_eq!((app.dialogs.open, app.dialogs.text.as_str()), (Some("bookmark"), "Draft"));
     }
 
     #[test]

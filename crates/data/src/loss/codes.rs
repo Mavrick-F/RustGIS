@@ -694,6 +694,13 @@ loss_codes! {
         "Check what the notice names, and correct it in the file or set it again.",
         "opening a project or importing a layout file whose elements, page, grid\nlabels or map frames needed a repair; setting line strokes, or reading saved line strokes\nwhose widths, offsets, dash patterns or marker settings needed to be brought into range; opening\na project or importing a map whose terrain exaggeration is outside 0 to 20, which is drawn at the\nnearest limit; opening a project, or importing a map, layer or style file, whose label settings\nwere out of range or didn't read and were adjusted, read as off or dropped, or that dropped a\nlabel class with no name or the name of an earlier class; opening or changing a project so that a\nlayout's map frame follows a [map theme](maps.md#map-themes) its map doesn't have, as when the theme\nis removed.",
     ),
+    ChangedFeatureIds => (
+        "changed.feature-ids",
+        Changed,
+        "Features were numbered from 1, as their own ids were the values of a field left out of the files.",
+        "Share the field the notice names too, to keep the features' own ids.",
+        "sharing a web layer (`share.webLayer`, `share.replaceWebLayer`) without the key field of a layer, such as a MySQL table's.",
+    ),
     ChangedCsvGuard => (
         "changed.csv-guard",
         Changed,

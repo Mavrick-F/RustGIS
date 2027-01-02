@@ -545,6 +545,12 @@ impl Dialogs {
         if name == "selectByAttributes" && s.map().layers.is_empty() {
             return Err(tl!("the map has no layers").into());
         }
+        // Read first, as a layer it can't share leaves the dialog that is open as it was.
+        let share_fields = match name {
+            "shareWebMap" => Some(crate::sharefields::Form::new(s, None)?),
+            "shareWebLayer" => Some(crate::sharefields::Form::new(s, active)?),
+            _ => None,
+        };
         // Each opening is counted, kept across the reset a new dialog starts from.
         let opened = self.opened + 1;
         *self = Dialogs {
@@ -554,6 +560,7 @@ impl Dialogs {
             edit: which == "pgAddLayer",
             reset_collapse: true,
             opened,
+            share_fields,
             ..Dialogs::default()
         };
         self.layer = active.or_else(|| s.map().layers.first()).map(|l| l.name.clone()).unwrap_or_default();
@@ -612,8 +619,6 @@ impl Dialogs {
                 self.field_map = Some(MapOwner::of(s));
                 self.opened_groups.clone_from(s.map().group_instances());
             }
-            "shareWebMap" => self.share_fields = Some(crate::sharefields::Form::new(s, None)?),
-            "shareWebLayer" => self.share_fields = Some(crate::sharefields::Form::new(s, active)?),
             // A file name can't hold a folder separator, which a project name may.
             "saveProject" => self.text = format!("{}.rgis", s.project.name.replace(['/', '\\'], "-")),
             "exportLayer" => {
