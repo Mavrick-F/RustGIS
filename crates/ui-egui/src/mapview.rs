@@ -1196,9 +1196,8 @@ impl MapView {
         self.gpu_frame.as_ref().map(|f| f.camera())
     }
 
-    /// Whether the map shown is a GPU scene that moves with the camera (vector meshes and raster
-    /// tiles) rather than a picture shifted and scaled until it is drawn again (diagnostics and
-    /// tests).
+    /// Whether the map shown is a GPU scene with map-positioned draws that move with the camera
+    /// (diagnostics and tests).
     pub fn moves_on_gpu(&self) -> bool {
         self.gpu_frame.as_ref().is_some_and(|f| !f.has_images)
     }
@@ -1838,11 +1837,13 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // shader; image scenes shift and scale as cached pictures while navigating.
     // A decline holds at its revision and zoom level (what it shows depends on both).
     let rev = declined_at(app.session.revision, &cam);
+    let gpu_backend = map_gpu_backend(app.map.render_state.as_ref());
     let gpu_ok = app.map.gpu_enabled
         && app.map.render_state.is_some()
         && !globe_view
         && ((cam.bearing == 0.0 && cam.pitch == 0.0)
-            || (app.map.gpu_turn_declined != Some(rev) && rustgis_engine::render::gpu_may_turn(app.session.map(), &turned_view)))
+            || (app.map.gpu_turn_declined != Some(rev)
+                && rustgis_engine::render::gpu_may_turn_with(app.session.map(), &turned_view, gpu_backend)))
         && app.session.map().view.effects.is_none()
         && app.session.map().view.color_vision == rustgis_engine::map::view::ColorVision::Normal
         && !rustgis_engine::render::blends(app.session.map(), &turned_view);
@@ -2002,8 +2003,15 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // (`render::sync_view`, before the map is copied for the worker); the worker's copy leaves them
     // alone (`Map::leave_reads`), so no read is lost to it or made twice.
     let contents_off = off_thread && has_frame && changes_off_frame(app.map.key, key);
+    // The first scene of a raster map can upload a whole band. Prepare it on the same
+    // worker as the settled frame even when there is no earlier frame to move.
+    let first_raster_frame = gpu_ok
+        && matches!(gpu_backend, rustgis_engine::render::Backend::GpuRaster { max_texture_side: 256.., .. })
+        && app.map.key.is_none_or(|k| k.map != key.map)
+        && app.session.map().layers.iter().any(|l| l.visible && l.raster.as_ref().is_some_and(|r| r.data.is_some()));
     let flat_settle = off_thread
-        && ((app.session.map().tiles.is_empty() && contents_off)
+        && (first_raster_frame
+            || (app.session.map().tiles.is_empty() && contents_off)
             || settles_off_frame(drawing_raster_tiles, app.session.map().tiles.is_empty() && has_frame, app.map.key, key));
     // A change to a flat map's appearance that leaves what is drawn unchanged (a layer's colour,
     // transparency, symbology, or labels) keeps the frame on screen, labels and all, until the
@@ -2198,7 +2206,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             }
         }
         if app.map.key != Some(key) && !app.map.tilt_settle.busy() && !app.map.stream_waiting {
-            let backend = if gpu_ok { rustgis_engine::render::Backend::GpuLive } else { rustgis_engine::render::Backend::Cpu };
+            let backend = if gpu_ok { gpu_backend } else { rustgis_engine::render::Backend::Cpu };
             let upload = gpu_upload(app, gpu_ok);
             app.map.tilt_settle.start_prepared(ui.ctx(), key, app.session.map().clone(), turned_view, backend, upload);
             // A worker the system refused wakes no frame: the next draws it here.
@@ -2328,7 +2336,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         app.map.motion_dropped = false;
     }
     // GPU fast path: during pan/zoom (or a camera animation) with an all-GPU scene (no CPU
-    // image runs — rasters and tiles don't re-project), only the camera changes, so rewrite
+    // image runs), only the camera changes, so rewrite
     // the per-draw uniforms instead of re-tessellating. `key` and `tex_camera` stay at the
     // last full render: the scene's contents (extent culling, the 0.35 px decimation, label
     // placement) are baked for that camera, so once the motion settles the still-stale key
@@ -2451,7 +2459,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                     k.sources = key.sources;
                 }
             } else {
-                let backend = if gpu_ok { rustgis_engine::render::Backend::GpuLive } else { rustgis_engine::render::Backend::Cpu };
+                let backend = if gpu_ok { gpu_backend } else { rustgis_engine::render::Backend::Cpu };
                 let upload = gpu_upload(app, gpu_ok);
                 app.map.motion_frame.start_prepared(ui.ctx(), job, app.session.map().clone(), view, backend, upload);
             }
@@ -2512,7 +2520,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 (Some(_), Some(_)) => {
                     let (out, s) = drawing(interacting, || {
                         keeping_unlocked(app.session.map_mut(), app.map.lock_deferred, |map| {
-                            rustgis_engine::render::render_backend(map, &view, rustgis_engine::render::Backend::GpuLive)
+                            rustgis_engine::render::render_backend(map, &view, gpu_backend)
                         })
                     });
                     lacks = s;
@@ -2818,6 +2826,10 @@ fn reads_in_place(m: &rustgis_engine::map::Map) -> bool {
 /// revision and the camera's zoom level, what the decline depends on.
 fn declined_at(revision: u64, cam: &Camera) -> (u64, i32) {
     (revision, (cam.res.max(1e-9).log2().round()) as i32)
+}
+
+fn map_gpu_backend(state: Option<&egui_wgpu::RenderState>) -> rustgis_engine::render::Backend {
+    rustgis_engine::render::Backend::GpuRaster { max_texture_side: state.map_or(0, crate::mapgpu::raster_texture_side), live_tiles: true }
 }
 
 /// The GPU scene buffers a worker uploaded for its frame (see [`gpu_upload`]), if it did.

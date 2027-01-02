@@ -58,7 +58,7 @@ use std::sync::Arc;
 
 use egui_wgpu::{CallbackResources, CallbackTrait, RenderState, wgpu};
 
-use rustgis_engine::render::gpu_scene::{self, CmdClip, DrawCmd, GpuScene, MeshTile, SceneTilt, TileMeshVertex, TileQuad};
+use rustgis_engine::render::gpu_scene::{self, CmdClip, DrawCmd, GpuScene, MeshTile, RasterDraw, SceneTilt, TileMeshVertex, TileQuad};
 use rustgis_engine::render::rustgis_tiles::cache::Payload;
 use rustgis_engine::render::tile_mesh::{MAX_PATTERNS, PatternSheet, TileMesh};
 
@@ -296,6 +296,7 @@ pub(crate) struct GpuMapRenderer {
     shadow_pipeline: wgpu::RenderPipeline,
     /// Raster tiles, each its own texture placed on the map.
     tile_pipeline: wgpu::RenderPipeline,
+    raster: Option<RasterPipeline>,
     /// Vector tile meshes, drawn where their square marked the stencil, and those squares.
     tile_mesh_pipeline: wgpu::RenderPipeline,
     tile_square_pipeline: wgpu::RenderPipeline,
@@ -608,6 +609,33 @@ impl GpuMapRenderer {
             samples,
             flat.clone(),
         );
+        let raster = (raster_texture_side(rs) >= 256).then(|| {
+            let texture = |binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            };
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("mapgpu_raster"),
+                entries: &[texture(0), texture(1), uniform_buf(wgpu::ShaderStages::FRAGMENT, 2, 32)],
+            });
+            let pipeline = pipeline(
+                "mapgpu_raster",
+                "vs_tile",
+                "fs_raster",
+                &tile_buffers,
+                &[&cmd_layout, &layout],
+                scene_format,
+                samples,
+                flat.clone(),
+            );
+            RasterPipeline { layout, pipeline, bands: Default::default() }
+        });
         let image_pipeline =
             pipeline("mapgpu_image", "vs_image", "fs_image", &[], &[&image_layout, &opacity_layout], scene_format, samples, flat.clone());
         let backdrop_pipeline =
@@ -651,6 +679,7 @@ impl GpuMapRenderer {
             extrude_pipeline,
             shadow_pipeline,
             tile_pipeline,
+            raster,
             tile_mesh_pipeline,
             tile_square_pipeline,
             blit_pipeline,
@@ -674,6 +703,176 @@ impl GpuMapRenderer {
             live_backlog: std::sync::atomic::AtomicBool::new(false),
         }
     }
+}
+
+impl GpuMapRenderer {
+    fn raster_draw(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        draw: &RasterDraw,
+        camera: CmdUniforms,
+        clip: CmdClip,
+    ) -> Option<SceneDraw> {
+        let raster = self.raster.as_ref()?;
+        let band = raster.band(device, queue, draw)?;
+        let lut = std::array::from_fn::<_, 512, _>(|i| {
+            if i < 256 {
+                let [r, g, b] = draw.ramp.get(i).copied().unwrap_or_default();
+                [r, g, b, 255]
+            } else {
+                let [r, g, b] = draw.tones.each_ref().map(|channel| channel.get(i - 256).copied().unwrap_or_default());
+                [r, g, b, 255]
+            }
+        });
+        let lut = upload_raster_texture(device, queue, [256, 2], wgpu::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&lut));
+        let style_uniforms = RasterUniforms {
+            range: draw.normalization,
+            nodata: draw.nodata.unwrap_or_default(),
+            flags: u32::from(draw.bilinear)
+                | (u32::from(draw.invert) << 1)
+                | (u32::from(draw.qualitative) << 2)
+                | (u32::from(draw.nodata.is_some()) << 3),
+            ramp_len: draw.ramp.len() as u32,
+            ramp_split: draw.ramp_split as u32,
+            padding: [0; 2],
+        };
+        let buffer =
+            |label, contents, usage| owned_buffer(device, &wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let style_uniforms = buffer("mapgpu_raster_style", bytemuck::bytes_of(&style_uniforms), wgpu::BufferUsages::UNIFORM);
+        let band_view = band.create_view(&wgpu::TextureViewDescriptor::default());
+        let lut_view = lut.create_view(&wgpu::TextureViewDescriptor::default());
+        let style = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mapgpu_raster_style"),
+            layout: &raster.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&band_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lut_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: style_uniforms.as_entire_binding() },
+            ],
+        });
+        let [[tx, ty], [rx, ry], [lx, ly], [bx, by]] = draw.corners;
+        let vertex = |x, y, u, v| TileVertex { position: [x, y], uv: [u, v], opacity: draw.opacity };
+        let (tl, tr, bl, br) = (vertex(tx, ty, 0.0, 0.0), vertex(rx, ry, 1.0, 0.0), vertex(lx, ly, 0.0, 1.0), vertex(bx, by, 1.0, 1.0));
+        let quad = [bl, br, tr, bl, tr, tl];
+        let vertices = buffer("mapgpu_raster_quad", bytemuck::cast_slice(&quad), wgpu::BufferUsages::VERTEX);
+        let uniforms =
+            buffer("mapgpu_raster_camera", bytemuck::bytes_of(&camera), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mapgpu_raster_camera"),
+            layout: &self.cmd_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.templates.as_entire_binding() },
+            ],
+        });
+        Some(SceneDraw::Raster {
+            vertices,
+            uniforms,
+            bind,
+            style,
+            _band: band,
+            _lut: lut,
+            _style_uniforms: style_uniforms,
+            origin: draw.origin,
+            clip,
+        })
+    }
+}
+
+pub(crate) fn raster_texture_side(rs: &RenderState) -> u32 {
+    let needed = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    if rs.adapter.get_texture_format_features(wgpu::TextureFormat::R32Float).allowed_usages.contains(needed) {
+        rs.device.limits().max_texture_dimension_2d
+    } else {
+        0
+    }
+}
+
+type RawRaster = rustgis_engine::data::raster::Raster;
+type RasterBandKey = (usize, usize);
+type RasterBands = std::collections::HashMap<RasterBandKey, (std::sync::Weak<RawRaster>, std::sync::Weak<Owned<wgpu::Texture>>)>;
+
+struct RasterPipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    // A restyle prepares the next draw while the current one still holds the band texture.
+    // Weak entries can't pin a removed raster or a texture that no draw uses.
+    bands: std::sync::Mutex<RasterBands>,
+}
+
+fn raster_band_key(draw: &RasterDraw) -> RasterBandKey {
+    (Arc::as_ptr(&draw.raster) as usize, draw.band)
+}
+
+fn upload_raster_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    [width, height]: [u32; 2],
+    format: wgpu::TextureFormat,
+    bytes: &[u8],
+) -> Owned<wgpu::Texture> {
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let texture = owned_texture(
+        device,
+        &wgpu::TextureDescriptor {
+            label: Some("mapgpu_raster"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+    );
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+        size,
+    );
+    texture
+}
+
+impl RasterPipeline {
+    fn end_scene(&self) {
+        let mut bands = self.bands.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        bands.retain(|_, (source, texture)| source.strong_count() > 0 && texture.strong_count() > 0);
+    }
+
+    fn band(&self, device: &wgpu::Device, queue: &wgpu::Queue, draw: &RasterDraw) -> Option<Arc<Owned<wgpu::Texture>>> {
+        let mut bands = self.bands.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = raster_band_key(draw);
+        if let Some((source, texture)) = bands.get(&key)
+            && source.ptr_eq(&Arc::downgrade(&draw.raster))
+            && let Some(texture) = texture.upgrade()
+        {
+            return Some(texture);
+        }
+        let raster = &draw.raster;
+        let pixels = &raster.bands.get(draw.band)?.data;
+        let texture = Arc::new(upload_raster_texture(
+            device,
+            queue,
+            [raster.width, raster.height],
+            wgpu::TextureFormat::R32Float,
+            bytemuck::cast_slice(pixels),
+        ));
+        bands.insert(key, (Arc::downgrade(raster), Arc::downgrade(&texture)));
+        Some(texture)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct RasterUniforms {
+    range: [f32; 2],
+    nodata: f32,
+    flags: u32,
+    ramp_len: u32,
+    ramp_split: u32,
+    padding: [u32; 2],
 }
 
 /// One corner of a tile (WGSL `TileIn`): origin-relative map units, where in the tile's picture,
@@ -1597,6 +1796,17 @@ pub(crate) enum SceneDraw {
         origin: [f64; 2],
         clip: CmdClip,
     },
+    Raster {
+        vertices: Owned<wgpu::Buffer>,
+        uniforms: Owned<wgpu::Buffer>,
+        bind: wgpu::BindGroup,
+        style: wgpu::BindGroup,
+        _band: Arc<Owned<wgpu::Texture>>,
+        _lut: Owned<wgpu::Texture>,
+        _style_uniforms: Owned<wgpu::Buffer>,
+        origin: [f64; 2],
+        clip: CmdClip,
+    },
 }
 
 /// A whole scene on the GPU, plus the view parameters needed to recompute per-draw uniforms
@@ -1784,6 +1994,15 @@ fn cmd_fits(limits: &wgpu::Limits, cmd: &DrawCmd) -> bool {
             let (w, h) = (pixmap.width(), pixmap.height());
             (1..=max_dim).contains(&w) && (1..=max_dim).contains(&h) && pixmap.data().len() as u64 == w as u64 * h as u64 * 4
         }
+        DrawCmd::Raster(draw) => {
+            let (w, h) = (draw.raster.width, draw.raster.height);
+            max_dim >= 256
+                && (1..=max_dim).contains(&w)
+                && (1..=max_dim).contains(&h)
+                && (1..=256).contains(&draw.ramp.len())
+                && draw.ramp_split < draw.ramp.len()
+                && draw.raster.bands.get(draw.band).is_some_and(|b| b.data.len() as u64 == u64::from(w) * u64::from(h))
+        }
         // A tile the device can't hold is left out (`LiveTiles::slot`).
         DrawCmd::LiveTiles { .. } => true,
         // A tile the device can't hold is left out (`TileTextures::bind`).
@@ -1813,6 +2032,21 @@ impl SceneBuffers {
         let limits = device.limits();
         if !scene.cmds.iter().all(|c| cmd_fits(&limits, c)) {
             return None;
+        }
+        // A scene can have many large bands. Bound their total before allocating textures;
+        // a tilted scene refers to the same source from several clipped draws.
+        let mut bands = std::collections::HashSet::new();
+        let mut band_bytes = 0u64;
+        for cmd in &scene.cmds {
+            if let DrawCmd::Raster(draw) = cmd
+                && bands.insert(raster_band_key(draw))
+            {
+                let cells = u64::from(draw.raster.width) * u64::from(draw.raster.height);
+                band_bytes = band_bytes.saturating_add(cells.saturating_mul(4));
+                if band_bytes > 128 * 1024 * 1024 {
+                    return None;
+                }
+            }
         }
         let mut draws = Vec::with_capacity(scene.cmds.len() + 1);
         let mut has_images = false;
@@ -1952,6 +2186,9 @@ impl SceneBuffers {
                         shadows: *shadows,
                     });
                 }
+                DrawCmd::Raster(draw) => {
+                    draws.push(r.raster_draw(device, queue, draw, CmdUniforms::new(&camera, size, ppp, draw.origin, tilt, clip), clip)?)
+                }
                 DrawCmd::Image { pixmap, opacity } => {
                     let texture = pictures.texture(device, queue, r, pixmap);
                     let uniform = owned_buffer(
@@ -2073,6 +2310,9 @@ impl SceneBuffers {
         tile_meshes.end_scene();
         layer_buffers.end_scene();
         pictures.end_scene();
+        if let Some(raster) = &r.raster {
+            raster.end_scene();
+        }
         let tiles_live =
             !live.is_empty() && !has_images && !has_tiles && !scene.cmds.iter().any(|c| matches!(c, DrawCmd::TileMeshes { .. }));
         let reach = gpu_scene::reach(&scene.cmds);
@@ -2105,6 +2345,7 @@ impl SceneBuffers {
                 SceneDraw::Mesh { uniforms, origin, clip, square, .. } => (uniforms, origin, clip, *square),
                 SceneDraw::Points { uniforms, origin, clip, .. }
                 | SceneDraw::Extrusion { uniforms, origin, clip, .. }
+                | SceneDraw::Raster { uniforms, origin, clip, .. }
                 | SceneDraw::Tiles { uniforms, origin, clip, .. } => (uniforms, origin, clip, None),
                 SceneDraw::Backdrop { uniforms, .. } => {
                     if let Some(t) = &self.tilt {
@@ -2222,6 +2463,15 @@ fn paint_draws(renderer: &GpuMapRenderer, draws: &[SceneDraw], rp: &mut wgpu::Re
                 }
             }
             SceneDraw::LiveTiles { n } => renderer.live.lock().unwrap_or_else(|e| e.into_inner()).paint(*n, rp),
+            SceneDraw::Raster { vertices, bind, style, .. } => {
+                if let Some(raster) = &renderer.raster {
+                    rp.set_pipeline(&raster.pipeline);
+                    rp.set_bind_group(0, bind, &[]);
+                    rp.set_bind_group(1, style, &[]);
+                    rp.set_vertex_buffer(0, vertices.slice(..));
+                    rp.draw(0..6, 0..1);
+                }
+            }
             SceneDraw::Tiles { vertices, textures, bind, .. } => {
                 rp.set_pipeline(&renderer.tile_pipeline);
                 rp.set_bind_group(0, bind, &[]);
@@ -2942,18 +3192,22 @@ mod tests {
             [view.width, view.height],
             view.pixels_per_point as f32,
         )?;
+        read_scene_pixels(&rs, &r, &bufs, view)
+    }
+
+    fn read_scene_pixels(rs: &RenderState, r: &GpuMapRenderer, bufs: &SceneBuffers, view: &View) -> Option<Vec<u8>> {
         let (w, h) = view.pixel_size();
         if w == 0 || h == 0 {
             return None;
         }
         // The production path: MSAA offscreen pass, resolved to a plain texture.
-        let tgt = SceneTarget::new(&rs.device, &r, [w, h])?;
+        let tgt = SceneTarget::new(&rs.device, r, [w, h])?;
         if let Some((f, _, _)) = bufs.live_frame(view.camera) {
             // Every picture uploaded, however many frames the pacing would take.
             while r.live.lock().unwrap().update(&rs.device, &rs.queue, &f.layers, &f.camera, bufs.size).uploads {}
         }
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("parity") });
-        record_scene(&r, &bufs.draws, bufs.clear, &tgt, &mut enc);
+        record_scene(r, &bufs.draws, bufs.clear, &tgt, &mut enc);
         // Buffer copies need 256-aligned rows; pad and strip on readback.
         let row_bytes = (w * 4).div_ceil(256) * 256;
         let buf = rs.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2987,6 +3241,142 @@ mod tests {
         drop(data);
         buf.unmap();
         Some(out)
+    }
+
+    fn stretch_raster(resampling: rustgis_engine::map::raster::Resampling) -> (Map, u32, View) {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::{Basemap, Ramp, RasterLayer, RasterRenderer, Stretch};
+        let mut map = Map::new("raster parity");
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        let band = (0..192)
+            .map(|i| match i % 48 {
+                38 => -9999.0,
+                39 => f32::NAN,
+                40 => f32::INFINITY,
+                _ => (i % 16) as f32 * 8.3 + (i / 16) as f32 * 0.7,
+            })
+            .collect();
+        let transform = GeoTransform { origin_x: -88.0, origin_y: 66.0, pixel_width: 11.0, pixel_height: -11.0 };
+        let raster =
+            Raster::new("grid", 16, 12, vec![band], transform, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let mut layer = RasterLayer::from_path(raster, "fixture.tif");
+        layer.style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::Terrain, invert: true, stops: None };
+        layer.style.stretch = Stretch::Custom { min: 10.0, max: 125.0, bands: None };
+        layer.style.resampling = resampling;
+        layer.style.gamma = 1.8;
+        layer.style.brightness = 12.0;
+        layer.style.contrast = 17.0;
+        let id = map.add_raster("grid", layer);
+        map.layer_mut(id).unwrap().transparency = 28.0;
+        let view = View { width: 144.0, height: 112.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.2, -0.3), 1.41), sky: true };
+        (map, id, view)
+    }
+
+    #[test]
+    fn raster_modes_and_device_limits_choose_the_cpu_path() {
+        use rustgis_engine::map::{Projection, RasterRenderer, Stretch, raster::Resampling};
+        let (mut map, id, view) = stretch_raster(Resampling::Bilinear);
+        let backend = |max_texture_side| Backend::GpuRaster { max_texture_side, live_tiles: false };
+        let kinds = |map: &mut Map, backend| {
+            let Some(RenderOutput::Gpu(scene)) = render::render_backend(map, &view, backend) else { panic!("flat GPU scene") };
+            (scene.cmds.iter().any(|c| matches!(c, DrawCmd::Raster(_))), scene.cmds.iter().any(|c| matches!(c, DrawCmd::Image { .. })))
+        };
+        assert_eq!(kinds(&mut map, backend(256)), (true, false));
+        assert_eq!(kinds(&mut map, backend(0)), (false, true), "unsupported texture format");
+        assert_eq!(kinds(&mut map, backend(15)), (false, true), "oversized band");
+        map.projection = Projection::Custom("EPSG:32631".into());
+        assert!(!kinds(&mut map, backend(256)).0, "reprojection uses the CPU path");
+        map.projection = Projection::WebMercator;
+        map.layer_mut(id).unwrap().raster.as_mut().unwrap().style.stretch = Stretch::HistogramEqualize;
+        assert_eq!(kinds(&mut map, backend(256)), (false, true), "histogram equalization");
+        map.layer_mut(id).unwrap().raster.as_mut().unwrap().style.renderer = RasterRenderer::Rgb { red: 0, green: 0, blue: 0 };
+        assert_eq!(kinds(&mut map, backend(256)), (false, true), "RGB");
+    }
+
+    #[test]
+    fn raster_pixels_follow_camera_and_keep_the_band_on_restyle() {
+        use rustgis_engine::map::{Ramp, RasterRenderer, Stretch, raster::Resampling};
+        let _serial = one_at_a_time();
+        let Some(rs) = headless_render_state() else { return };
+        let max_texture_side = raster_texture_side(&rs);
+        if max_texture_side < 256 {
+            eprintln!("adapter has no R32Float texture binding");
+            return;
+        }
+        let renderer = GpuMapRenderer::new(&rs);
+        let backend = Backend::GpuRaster { max_texture_side, live_tiles: false };
+        let [nearest, bilinear] = Resampling::ALL;
+        for sampling in [nearest, bilinear] {
+            let (mut map, id, view) = stretch_raster(sampling);
+            let prepare = |map: &mut Map, view: &View| {
+                let Some(RenderOutput::Gpu(scene)) = render::render_backend(map, view, backend) else { panic!("GPU raster scene") };
+                assert!(scene.cmds.iter().any(|c| matches!(c, DrawCmd::Raster(_))));
+                let bufs = SceneBuffers::from_scene(
+                    &rs.device,
+                    &rs.queue,
+                    &renderer,
+                    &scene,
+                    view.camera,
+                    [view.width, view.height],
+                    view.pixels_per_point as f32,
+                )
+                .expect("upload");
+                assert!(!bufs.has_images);
+                bufs
+            };
+            let band_id = |bufs: &SceneBuffers| {
+                bufs.draws
+                    .iter()
+                    .find_map(|draw| match draw {
+                        SceneDraw::Raster { _band, .. } => Some(_band.id()),
+                        _ => None,
+                    })
+                    .expect("raw band texture")
+            };
+            let parity = |map: &mut Map, view: &View, bufs: &SceneBuffers, allowance| {
+                let cpu = render::render(map, view).unwrap();
+                let gpu = read_scene_pixels(&rs, &renderer, bufs, view).expect("GPU readback");
+                let (w, h) = view.pixel_size();
+                let (mean, over) = diff_stats(cpu.pixmap.data(), &gpu);
+                let structural = structural_outliers(cpu.pixmap.data(), &gpu, w as usize, h as usize);
+                // Turning warps the CPU image, which spreads color around cell edges. The GPU
+                // samples the band in the view directly. Interiors must still agree.
+                let edge_allowance = if view.camera.bearing == 0.0 { 0.025 } else { 0.10 };
+                assert!(
+                    mean < allowance && over < edge_allowance && structural == 0,
+                    "{sampling:?} at {:?}: mean {mean}, outliers {over}, structural {structural}",
+                    view.camera
+                );
+                gpu
+            };
+
+            let bufs = prepare(&mut map, &view);
+            let first = parity(&mut map, &view, &bufs, 0.5);
+            let moved = View { camera: Camera::new(Coord::new(9.2, -2.1), 1.28), ..view };
+            assert!(bufs.follows(&moved.camera));
+            bufs.set_camera(&rs.queue, &moved.camera);
+            let moved_pixels = parity(&mut map, &moved, &bufs, 0.5);
+            assert_ne!(first, moved_pixels);
+            let layer = map.layer_mut(id).unwrap();
+            layer.transparency = 12.0;
+            let style = &mut layer.raster.as_mut().unwrap().style;
+            style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::Aurora, invert: false, stops: None };
+            style.stretch = Stretch::Custom { min: 0.0, max: 102.0, bands: None };
+            style.gamma = 0.8;
+            let restyled = prepare(&mut map, &moved);
+            assert_eq!(band_id(&bufs), band_id(&restyled), "restyling shares the uploaded band");
+            assert_ne!(parity(&mut map, &moved, &restyled, 0.5), moved_pixels);
+
+            map.layer_mut(id).unwrap().raster.as_mut().unwrap().style.rotation = 13.0;
+            for pitch in [0.0, 19.0] {
+                let camera = Camera { bearing: 11.0, pitch, ..moved.camera };
+                let turned = View { camera, ..moved };
+                let rotated = prepare(&mut map, &turned);
+                assert_eq!(band_id(&restyled), band_id(&rotated));
+                parity(&mut map, &turned, &rotated, 2.0);
+            }
+        }
     }
 
     /// Pixels differing by >16 whose 3×3 neighbourhood in the CPU render is FLAT (max − min

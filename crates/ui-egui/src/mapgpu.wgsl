@@ -444,3 +444,113 @@ fn vs_tile_square(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
 fn fs_tile_square() -> @location(0) vec4f {
     return vec4f(0.0);
 }
+
+// ---- held raster band (shares the tile quad vertex shader) ----
+
+struct RasterUniforms {
+    range: vec2f,
+    nodata: f32,
+    flags: u32,
+    ramp_len: u32,
+    ramp_split: u32,
+    padding: vec2u,
+};
+
+@group(1) @binding(0) var t_raster: texture_2d<f32>;
+@group(1) @binding(1) var t_raster_lut: texture_2d<f32>;
+@group(1) @binding(2) var<uniform> u_raster: RasterUniforms;
+
+fn raster_finite(v: f32) -> bool {
+    // Test the exponent so infinities and NaNs remain invalid even on shaders that
+    // optimize floating-point comparisons assuming NaN never occurs.
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn raster_valid(v: f32) -> bool {
+    return raster_finite(v) && ((u_raster.flags & 8u) == 0u || v != u_raster.nodata);
+}
+
+fn raster_value(p: vec2f, size: vec2i, nearest: f32) -> f32 {
+    if (u_raster.flags & 1u) == 0u {
+        return nearest;
+    }
+    let centers = p - vec2f(0.5);
+    let ij = vec2i(floor(centers));
+    if any(ij < vec2i(0)) || any(ij + vec2i(1) >= size) {
+        return nearest;
+    }
+    let a = textureLoad(t_raster, ij, 0).r;
+    let b = textureLoad(t_raster, ij + vec2i(1, 0), 0).r;
+    let c = textureLoad(t_raster, ij + vec2i(0, 1), 0).r;
+    let d = textureLoad(t_raster, ij + vec2i(1, 1), 0).r;
+    // Like the CPU sampler, use the nearest cell if any neighbour is missing.
+    if !raster_valid(a) || !raster_valid(b) || !raster_valid(c) || !raster_valid(d) {
+        return nearest;
+    }
+    let f = fract(centers);
+    let top = a + (b - a) * f.x;
+    let bottom = c + (d - c) * f.x;
+    return top + (bottom - top) * f.y;
+}
+
+fn raster_ramp(x: f32) -> vec3i {
+    var t = x;
+    var first = 0u;
+    var count = u_raster.ramp_len;
+    if u_raster.ramp_split != 0u {
+        if t < 0.5 {
+            count = u_raster.ramp_split;
+            t = t * 2.0;
+        } else {
+            first = u_raster.ramp_split;
+            count = count - first;
+            t = t * 2.0 - 1.0;
+        }
+    }
+    let f = t * f32(count - 1u);
+    if (u_raster.flags & 4u) != 0u {
+        return vec3i(round(textureLoad(t_raster_lut, vec2i(i32(first) + i32(floor(f + 0.5)), 0), 0).rgb * 255.0));
+    }
+    let i = u32(f);
+    let j = min(i + 1u, count - 1u);
+    let a = round(textureLoad(t_raster_lut, vec2i(i32(first + i), 0), 0).rgb * 255.0);
+    let b = round(textureLoad(t_raster_lut, vec2i(i32(first + j), 0), 0).rgb * 255.0);
+    return vec3i(floor(a + (b - a) * fract(f) + vec3f(0.5)));
+}
+
+@fragment
+fn fs_raster(in: TileOut) -> @location(0) vec4f {
+    let size = vec2i(textureDimensions(t_raster));
+    let p = in.uv * vec2f(size);
+    let ij = vec2i(floor(p));
+    if !kept(in.depth, u_tile) || any(ij < vec2i(0)) || any(ij >= size) {
+        discard;
+    }
+    let nearest = textureLoad(t_raster, ij, 0).r;
+    // The nearest cell is also one of the four neighbours, so a hole always falls back to it.
+    if !raster_valid(nearest) {
+        discard;
+    }
+    let value = raster_value(p, size, nearest);
+    if !raster_finite(value) {
+        discard;
+    }
+    var t = 0.5;
+    if u_raster.range.y > 0.0 {
+        t = clamp((value - u_raster.range.x) / u_raster.range.y, 0.0, 1.0);
+    }
+    if (u_raster.flags & 2u) != 0u {
+        t = 1.0 - t;
+    }
+    let rgb = raster_ramp(t);
+    let color = vec4f(
+        textureLoad(t_raster_lut, vec2i(rgb.r, 1), 0).r,
+        textureLoad(t_raster_lut, vec2i(rgb.g, 1), 0).g,
+        textureLoad(t_raster_lut, vec2i(rgb.b, 1), 0).b,
+        1.0,
+    ) * in.opacity;
+    if u_tile.viewport.z > 0.5 {
+        return tilted(color, in.depth, u_tile);
+    }
+    return color;
+}

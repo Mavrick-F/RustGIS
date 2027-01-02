@@ -710,12 +710,28 @@ pub enum Backend {
     /// A GPU scene whose raster tile layers, on a flat north-up map, are left for the GPU map to
     /// place for every frame it shows ([`gpu_scene::DrawCmd::LiveTiles`], #635).
     GpuLive,
+    /// A renderer that can also sample raw raster bands. Zero retains the CPU raster path.
+    GpuRaster {
+        max_texture_side: u32,
+        live_tiles: bool,
+    },
 }
 
 impl Backend {
     /// Whether this is a GPU scene.
     pub fn is_gpu(self) -> bool {
-        matches!(self, Backend::Gpu | Backend::GpuLive)
+        self != Backend::Cpu
+    }
+
+    fn raster_side(self) -> u32 {
+        match self {
+            Self::GpuRaster { max_texture_side, .. } => max_texture_side,
+            _ => 0,
+        }
+    }
+
+    fn live_tiles(self) -> bool {
+        matches!(self, Self::GpuLive | Self::GpuRaster { live_tiles: true, .. })
     }
 }
 
@@ -728,7 +744,8 @@ pub enum RenderOutput {
 /// Renders the map for the screen in the chosen backend. `Backend::Cpu` is exactly
 /// [`render`]; `Backend::Gpu` draws what it can as tessellated meshes and everything else
 /// (basemap, tiles, rasters, masked/transparent layers) as CPU-rasterized images in the same
-/// z-order. A frame with a blended layer is the CPU's ([`blends`]).
+/// z-order. `Backend::GpuRaster` also draws eligible held rasters directly. A frame with a
+/// blended layer is the CPU's ([`blends`]).
 /// A pass spanning a linked archive reload returns `None`; redraw against the new source.
 pub fn render_backend(map: &mut Map, view: &View, backend: Backend) -> Option<RenderOutput> {
     raster::with_screen_tiles(true, || render_with_backend(map, view, false, backend))
@@ -2966,7 +2983,7 @@ fn render_pass(
         // shared pending result before its owner installs it, even for a plain chunk source.
         let mut output = if backend.is_gpu() {
             let counted = approximations::obstacles_counted();
-            gpu_turned(&mut snapshot, &view, full_res_rasters, true, failed_source, env).map(RenderOutput::Gpu).or_else(|| {
+            gpu_turned(&mut snapshot, &view, full_res_rasters, true, failed_source, env, backend).map(RenderOutput::Gpu).or_else(|| {
                 // The bands are drawn again: what the attempt left out is counted once.
                 approximations::obstacles_uncount(counted);
                 render_tilted(&mut snapshot, &view, full_res_rasters, true, failed_source, env).map(RenderOutput::Cpu)
@@ -2993,7 +3010,7 @@ fn render_pass(
         let counted = approximations::obstacles_counted();
         if backend.is_gpu()
             && (camera.pitch != 0.0 || camera.bearing != 0.0)
-            && let Some(scene) = gpu_turned(map, &view, full_res_rasters, false, failed_source, env)
+            && let Some(scene) = gpu_turned(map, &view, full_res_rasters, false, failed_source, env, backend)
         {
             return Some(RenderOutput::Gpu(scene));
         }
@@ -4364,9 +4381,10 @@ fn gpu_turned(
     sources_ready: bool,
     failed_source: &mut Option<u64>,
     env: &Env,
+    backend: Backend,
 ) -> Option<gpu_scene::GpuScene> {
     use gpu_scene::{CmdClip, DrawCmd, GpuScene, SceneTilt};
-    if !gpu_may_turn(map, view) {
+    if !gpu_may_turn_with(map, view, backend) {
         return None;
     }
     let pictures = |cmds: &[DrawCmd]| cmds.iter().any(|c| matches!(c, DrawCmd::Image { .. }));
@@ -4375,7 +4393,7 @@ fn gpu_turned(
     if view.camera.pitch == 0.0 {
         let north = turned_north(view);
         let Some(RenderOutput::Gpu(scene)) =
-            render_frame(map, &north, full_res_rasters, Backend::Gpu, Labels::Turned(view), false, failed_source, env)
+            render_frame(map, &north, full_res_rasters, backend, Labels::Turned(view), false, failed_source, env)
         else {
             return None;
         };
@@ -4420,7 +4438,7 @@ fn gpu_turned(
         let spread = scale * b.depth_per_unit;
         let (grow, spread) = if grow.is_finite() && spread.is_finite() { (grow, spread) } else { (f64::MAX, f64::MAX) };
         GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, slot: i, grow, spread, margin, meshed })));
-        let frame = render_frame(map, &v, full_res_rasters, Backend::Gpu, Labels::Tilted(view, &mut gathered), false, failed_source, env);
+        let frame = render_frame(map, &v, full_res_rasters, backend, Labels::Tilted(view, &mut gathered), false, failed_source, env);
         meshed = GPU_BAND.with(|g| g.take()).map_or(meshed, |g| g.meshed);
         let Some(RenderOutput::Gpu(scene)) = frame else {
             if cancel::requested() {
@@ -4613,6 +4631,11 @@ pub fn blends(map: &Map, view: &View) -> bool {
 /// as an opaque layer, for its labels. A cheap check made before any drawing; labels with icons can
 /// still decline the scene once it is drawn.
 pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
+    gpu_may_turn_with(map, view, Backend::Gpu)
+}
+
+/// Whether the chosen backend can try to draw this turned view.
+pub fn gpu_may_turn_with(map: &Map, view: &View, backend: Backend) -> bool {
     if map.projection.is_globe()
         || !map.view.effects.is_none()
         || map.view.color_vision != rustgis_map::view::ColorVision::Normal
@@ -4631,8 +4654,9 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
         if shows_nothing && !l.labels.enabled {
             return true;
         }
-        l.raster.is_none()
-            && (shows_nothing || (l.opacity() >= 0.999 && !faded.contains_key(&l.id)))
+        let raster = l.raster.is_some();
+        (!raster || backend.raster_side() > 0)
+            && (raster || shows_nothing || (l.opacity() >= 0.999 && !faded.contains_key(&l.id)))
             && l.mask.is_none()
             && l.raster_mask.is_none()
             && l.blend == rustgis_map::effects::Blend::Normal
@@ -6846,7 +6870,7 @@ fn draw_frame_attempt(
                 // A tilted view's bands are drawn at their own densities: their tiles as pictures.
                 let meshes = !matches!(labels_to, Labels::Tilted(..));
                 // Only a frame for the view itself (not a turned or tilted view's north-up stand-in).
-                let live = backend == Backend::GpuLive && matches!(labels_to, Labels::Own);
+                let live = backend.live_tiles() && matches!(labels_to, Labels::Own);
                 let blended = |i: &usize| map.tiles.get(*i).is_some_and(|t| t.blend != rustgis_map::effects::Blend::Normal);
                 let mask_of = |i: &usize| tile_masks.iter().find(|(t, _)| t == i).map(|(_, m)| m);
                 // A layer's own tone (#5200), for one that shows.
@@ -7408,6 +7432,29 @@ fn draw_frame_attempt(
                     })
                 })
                 .flatten();
+            if backend.raster_side() != 0
+                && !full_res_rasters
+                && !preview
+                && !rl.is_reading()
+                && address.is_none()
+                && globe.is_none()
+                && mask.is_none()
+                && layer.mask.is_none()
+                && layer.raster_mask.is_none()
+                && map.swipe.is_none_or(|(id, _)| id != layer.id)
+                && layer.blend == normal
+                && tone.is_none()
+                && let Some(data) = rl.drawing_grid()
+                && let Some(draw) = raster::gpu_draw(data, &rl.style, &flat, view, opacity, backend.raster_side())
+            {
+                flush_acc(pm.pixels(), &mut cmds, &mut cpu_dirty, &mut runs)?;
+                cmds.push(gpu_scene::DrawCmd::Raster(draw));
+                continue;
+            }
+            if pictureless {
+                // A turned or tilted scene would discard the CPU picture and draw it again.
+                return None;
+            }
             if let Some(data) = rl.drawing_grid().or(remote_grid.as_ref()).map(std::sync::Arc::as_ref) {
                 let preview_style = preview.then(|| rl.preview_style(data));
                 let place = match &globe {
@@ -11397,7 +11444,7 @@ fn draw_frame_attempt(
                 label_layers,
             }))
         }
-        Backend::Gpu | Backend::GpuLive => {
+        Backend::Gpu | Backend::GpuLive | Backend::GpuRaster { .. } => {
             flush_acc(pm.pixels(), &mut cmds, &mut cpu_dirty, &mut runs)?;
             share_kept_pictures(&mut cmds, &mut kept_pictures);
             // Pathological CPU/GPU alternation (rasters, masks, blends between every vector
@@ -19362,6 +19409,7 @@ mod tests {
                 gpu_scene::DrawCmd::Points { .. } => "points",
                 gpu_scene::DrawCmd::Extrusion { .. } => "extrusion",
                 gpu_scene::DrawCmd::Image { .. } => "image",
+                gpu_scene::DrawCmd::Raster(_) => "raster",
                 gpu_scene::DrawCmd::Tiles { .. } => "tiles",
                 gpu_scene::DrawCmd::LiveTiles { .. } => "live tiles",
                 gpu_scene::DrawCmd::TileMeshes { .. } => "tile meshes",

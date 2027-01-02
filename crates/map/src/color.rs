@@ -584,6 +584,24 @@ impl Ramp {
         }
     }
 
+    /// Evenly spaced RGB stops, with the split index for ramps whose two halves meet abruptly.
+    /// The default black-to-white stretch uses endpoints at 0 and 255. Its stops can also
+    /// be used directly by a renderer that accepts evenly spaced RGB stops.
+    pub fn rgb_stops(&self) -> Option<(&'static [[u8; 3]], usize)> {
+        if let Self::Matplotlib(c) = self
+            && matches!(c.stops(), [(0, [0, 0, 0]), (255, [255, 255, 255])])
+            && c.kind() == RampKind::Sequential
+        {
+            return Some((&[[0; 3], [255; 3]], 0));
+        }
+        let stops = self.stops();
+        if stops.is_empty() {
+            return None;
+        }
+        let split = if matches!(self, Ramp::Oleron | Ramp::Topo) { scientific::SPLIT.min(stops.len()) } else { 0 };
+        Some((stops, split))
+    }
+
     pub fn is_qualitative(&self) -> bool {
         self.kind() == RampKind::Qualitative
     }

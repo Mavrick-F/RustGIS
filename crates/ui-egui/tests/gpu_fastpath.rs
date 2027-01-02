@@ -58,6 +58,10 @@ fn serve_planet_tiles() {
 /// A wgpu harness sharing one render state with the app (the ui_shot pattern), so the GPU
 /// backend engages. `None` on hosts without an adapter.
 fn harness() -> Option<egui_kittest::Harness<'static, RustGisApp>> {
+    harness_with_float_textures(false)
+}
+
+fn harness_with_float_textures(required: bool) -> Option<egui_kittest::Harness<'static, RustGisApp>> {
     let setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew::without_display_handle());
     let instance = pollster::block_on(setup.new_instance());
     let rs = pollster::block_on(egui_wgpu::RenderState::create(
@@ -67,6 +71,10 @@ fn harness() -> Option<egui_kittest::Harness<'static, RustGisApp>> {
         egui_wgpu::RendererOptions::PREDICTABLE,
     ))
     .ok()?;
+    let needed = egui_wgpu::wgpu::TextureUsages::TEXTURE_BINDING | egui_wgpu::wgpu::TextureUsages::COPY_DST;
+    if required && !rs.adapter.get_texture_format_features(egui_wgpu::wgpu::TextureFormat::R32Float).allowed_usages.contains(needed) {
+        return None;
+    }
     let mut app = RustGisApp::with_sample();
     app.set_render_state(Some(rs.clone()));
     app.run("ui.map.gpu", json!({"on": true})).expect("gpu on");
@@ -332,6 +340,41 @@ fn raster_tiles_move_with_the_camera_on_the_gpu() {
         }
         assert_gpu_picture_matches_cpu(&mut h);
     }
+}
+
+/// The zoom gesture updates the raster quad's camera and leaves the full frame alone.
+#[test]
+fn held_raster_moves_with_the_gpu_camera() {
+    use rustgis_ui_egui::rustgis_engine::{
+        data::raster::{ColorHint, Crs, GeoTransform, Raster},
+        geom::Coord,
+        map::{Basemap, Camera, Map, RasterLayer},
+    };
+    let _serial = one_at_a_time();
+    let Some(mut h) = harness_with_float_textures(true) else { return };
+    let transform = GeoTransform { origin_x: -4000.0, origin_y: 4000.0, pixel_width: 125.0, pixel_height: -125.0 };
+    let band = (0..4096).map(|i| (i % 64 + i / 64) as f32).collect();
+    let raster = Raster::new("DEM", 64, 64, vec![band], transform, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+    let mut m = Map::new("GPU raster");
+    m.basemap = Basemap::Blank;
+    m.graticule = false;
+    m.camera = Camera::new(Coord::new(0.0, 0.0), 10.0);
+    m.add_raster("DEM", RasterLayer::from_path(raster, "dem.tif"));
+    *h.state_mut().session.map_mut() = m;
+    h.state_mut().map.invalidate();
+    wait_for_frame(&mut h);
+    assert!(h.state().map.moves_on_gpu(), "the held raster draws without a screen image");
+    let before = h.state().map.full_frame_camera();
+    let pos = h.state().map.view_rect.expect("map rectangle").0.center() + egui::vec2(20.0, 10.0);
+    h.input_mut().events.extend([egui::Event::PointerMoved(pos), egui::Event::Zoom(1.05)]);
+    h.step();
+    let app = h.state();
+    let camera = app.session.map().camera;
+    assert_ne!(camera.center, before.center, "the off-centre gesture panned");
+    assert!(camera.res < before.res, "the gesture zoomed in");
+    assert_eq!(app.map.scene_camera(), Some(camera), "the quad followed the gesture");
+    assert_eq!(app.map.full_frame_camera(), before, "the gesture reused the scene");
+    assert_gpu_picture_matches_cpu(&mut h);
 }
 
 /// Waiting for a live scene must include paints: tile uploads are paced in the GPU callback,

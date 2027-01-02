@@ -33,6 +33,7 @@ pub fn reach(cmds: &[DrawCmd]) -> f64 {
             DrawCmd::Mesh { vertices, .. } => vertices.iter().map(|v| far(&v.position)).fold(0.0, f64::max),
             DrawCmd::Points { instances, .. } => instances.iter().map(|p| far(&p.position)).fold(0.0, f64::max),
             DrawCmd::Extrusion { vertices, .. } => vertices.iter().map(|v| far(&v.position[..2])).fold(0.0, f64::max),
+            DrawCmd::Raster(raster) => raster.corners.iter().map(|v| far(v)).fold(0.0, f64::max),
             _ => 0.0,
         })
         .fold(0.0, f64::max)
@@ -109,6 +110,8 @@ impl CmdClip {
 /// that need tiny-skia: masks, transparency, aggregation, extrusion) at its
 /// exact z-position; `Mesh`/`Points` are lyon-tessellated vector layers.
 pub enum DrawCmd {
+    /// A raw raster band placed on the map and styled by the fragment shader.
+    Raster(RasterDraw),
     /// Screen-sized premultiplied RGBA, drawn covering the whole map view at `opacity` (the
     /// picture's every channel times it, placed over what is under it). The pixmap is moved in,
     /// not copied — flushing the CPU accumulator doesn't pay a full-screen `to_vec`. Shared: a
@@ -162,8 +165,8 @@ pub enum DrawCmd {
 }
 
 impl DrawCmd {
-    /// A command sharing this one's data, for a scene to draw again; `None` for an extrusion,
-    /// whose data isn't shared (only a tilted view's scenes have them, and those keep nothing).
+    /// A command for a saved frame checkpoint. Extrusions belong to one tilted scene.
+    /// Held raster draws belong to the current scene so checkpoints cannot pin replaced bands.
     pub fn share(&self) -> Option<DrawCmd> {
         Some(match self {
             DrawCmd::Image { pixmap, opacity } => DrawCmd::Image { pixmap: Arc::clone(pixmap), opacity: *opacity },
@@ -171,7 +174,7 @@ impl DrawCmd {
                 DrawCmd::Mesh { origin: *origin, vertices: Arc::clone(vertices), indices: Arc::clone(indices), square: *square }
             }
             DrawCmd::Points { origin, instances } => DrawCmd::Points { origin: *origin, instances: Arc::clone(instances) },
-            DrawCmd::Extrusion { .. } => return None,
+            DrawCmd::Raster(_) | DrawCmd::Extrusion { .. } => return None,
             DrawCmd::Tiles { origin, tiles } => DrawCmd::Tiles { origin: *origin, tiles: tiles.clone() },
             DrawCmd::LiveTiles { index, name, spec, opacity, archive_revision, open_guard } => DrawCmd::LiveTiles {
                 index: *index,
@@ -184,6 +187,24 @@ impl DrawCmd {
             DrawCmd::TileMeshes { tiles } => DrawCmd::TileMeshes { tiles: tiles.clone() },
         })
     }
+}
+
+/// One affine raster image and its lightweight draw settings. The source band is shared with
+/// the map. Corners are in source row order (top left, top right, bottom left, bottom right).
+pub struct RasterDraw {
+    pub raster: Arc<rustgis_data::raster::Raster>,
+    pub band: usize,
+    pub origin: [f64; 2],
+    pub corners: [[f32; 2]; 4],
+    pub normalization: [f32; 2],
+    pub nodata: Option<f32>,
+    pub opacity: f32,
+    pub bilinear: bool,
+    pub invert: bool,
+    pub qualitative: bool,
+    pub ramp: &'static [[u8; 3]],
+    pub ramp_split: usize,
+    pub tones: Box<[[u8; 256]; 3]>,
 }
 
 /// One tile of a [`DrawCmd::TileMeshes`].

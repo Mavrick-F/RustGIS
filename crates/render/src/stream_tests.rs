@@ -1783,7 +1783,7 @@ fn a_tilted_view_of_a_streamed_layer_too_dense_to_mesh_is_drawn_on_the_cpu() {
     // The GPU attempt alone: it declines, with no error for the source and no failed source.
     crate::MESHED.with(|m| m.borrow_mut().clear());
     let mut failed = None;
-    assert!(crate::gpu_turned(&mut map, &view, false, false, &mut failed, &crate::Env::default()).is_none());
+    assert!(crate::gpu_turned(&mut map, &view, false, false, &mut failed, &crate::Env::default(), crate::Backend::Gpu).is_none());
     assert!(crate::MESHED.with(|m| m.borrow().iter().any(|(_, too_dense)| *too_dense)), "a batch past the limit");
     assert!(failed.is_none() && map.layers[0].source.as_ref().is_some_and(|s| s.error.is_none()), "no error: {failed:?}");
     let Some(RenderOutput::Cpu(gpu)) = render_backend(&mut map, &view, Backend::Gpu) else { panic!("drawn on the CPU") };

@@ -121,6 +121,101 @@ pub(crate) fn full_turn_width(r: &Raster) -> Option<i64> {
     r.full_turn_width()
 }
 
+/// Maximum raw band size offered to the GPU, also bounding the transient upload.
+const MAX_GPU_RASTER_CELLS: u64 = 4096 * 4096;
+
+pub(crate) fn gpu_draw(
+    raster: &std::sync::Arc<Raster>,
+    style: &RasterStyle,
+    flat: &Flat,
+    view: &View,
+    opacity: f32,
+    max_side: u32,
+) -> Option<crate::gpu_scene::RasterDraw> {
+    use rustgis_data::raster::Crs;
+    use rustgis_map::raster::{Normalizer, Stretch};
+
+    let RasterRenderer::Stretch { band, ramp, invert, stops: None } = &style.renderer else { return None };
+    let same_crs = if matches!(flat, Flat::Mercator) {
+        matches!(raster.crs, Crs::WebMercator | Crs::Engineering)
+    } else {
+        flat.direct_system() == Some(raster.crs)
+    };
+    // Geographic grids can wrap. The CPU also deliberately resamples its output at high DPI.
+    if !same_crs
+        || raster.transformer().is_geographic()
+        || raster.full_turn_width().is_some()
+        || view.pixels_per_point >= 1.5
+        || style.dra
+        || style.stretch == Stretch::HistogramEqualize
+        || matches!(style.stretch, Stretch::Custom { min, max, bands } if
+            !bands.as_ref().and_then(|b| b.first()).copied().unwrap_or([min, max]).into_iter().all(f64::is_finite))
+        || !style.mask.is_empty()
+        || !style.rotation.is_finite()
+        || renderer_alpha(raster, &style.renderer).is_some()
+        || !raster.transform.is_valid()
+        || !(1..=max_side).contains(&raster.width)
+        || !(1..=max_side).contains(&raster.height)
+    {
+        return None;
+    }
+    let cells = u64::from(raster.width) * u64::from(raster.height);
+    let source_band = raster.bands.get(*band)?;
+    if cells > MAX_GPU_RASTER_CELLS || source_band.data.len() as u64 != cells {
+        return None;
+    }
+    let (ramp_stops, ramp_split) = ramp.rgb_stops()?;
+    if ramp_stops.len() > 256 {
+        return None;
+    }
+    let norm = Normalizer::drawn(style, raster, 0, &source_band.stats);
+    let span = (norm.hi - norm.lo).max(0.0);
+    let (lo, width) = (norm.lo as f32, span as f32);
+    if !lo.is_finite()
+        || !width.is_finite()
+        || (span > 0.0 && (width < f32::MIN_POSITIVE || (f64::from(lo) - norm.lo).abs() > span / 4096.0))
+    {
+        return None;
+    }
+    let transform = raster.transform;
+    let (w, h) = (f64::from(raster.width), f64::from(raster.height));
+    let rotated = style.rotation.rem_euclid(360.0).abs() > 1e-6;
+    let center = if rotated {
+        let ((ax, ay), (bx, by)) = screen_bounds(raster, view, Place::Flat(flat, ""), None)?;
+        view.camera.to_map((ax + bx) * 0.5, (ay + by) * 0.5, view.width, view.height)
+    } else {
+        transform.to_world(w * 0.5, h * 0.5)
+    };
+    let (sin, cos) = (-style.rotation.rem_euclid(360.0).to_radians()).sin_cos();
+    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(col, row)| {
+        let p = transform.to_world(col, row);
+        let (x, y) = (p.x - center.x, p.y - center.y);
+        if rotated { [(x * cos - y * sin) as f32, (x * sin + y * cos) as f32] } else { [x as f32, y as f32] }
+    });
+    let reach = corners.iter().flatten().map(|v| f64::from(v.abs())).fold(0.0, f64::max);
+    if !center.is_finite()
+        || !corners.iter().flatten().all(|v| v.is_finite())
+        || !crate::gpu_scene::f32_holds(reach, view.camera.res / view.pixels_per_point)
+    {
+        return None;
+    }
+    Some(crate::gpu_scene::RasterDraw {
+        raster: raster.clone(),
+        band: *band,
+        origin: [center.x, center.y],
+        corners,
+        normalization: [lo, width],
+        nodata: raster.nodata.map(|v| v as f32).filter(|v| v.is_finite()),
+        opacity,
+        bilinear: style.resampling == Resampling::Bilinear,
+        invert: *invert != raster.white_is_zero,
+        qualitative: ramp.is_qualitative(),
+        ramp: ramp_stops,
+        ramp_split,
+        tones: Box::new(style.drawn_luts()),
+    })
+}
+
 /// The value of `band` at a pixel, unless it is no data, masked or outside the grid.
 fn value(r: &Raster, mask: &RasterMask, band: usize, col: i64, row: i64, wrap_width: Option<i64>) -> Option<f32> {
     let col = wrap_width.map_or(col, |w| if col < 0 || col >= w { col.rem_euclid(w) } else { col });
