@@ -335,6 +335,27 @@ fn a_path_in_another_case_is_the_same_file_where_the_disk_says_so() {
     let first = s.project.shared[0].id;
     s.run("share.saveWebMap", &json!({"item": first})).unwrap();
     assert_eq!(shared(&upper)["Sites"].get("note").is_none(), one_file);
+    // Its name on the disk, `Map.html`, goes with it.
+    std::fs::remove_file(&lower).unwrap();
+    let second = s.project.shared.iter().find(|i| i.path.ends_with("map.html")).unwrap().id;
+    s.run("share.saveWebMap", &json!({"item": second})).unwrap();
+    assert_eq!(shared(&lower), json!({"Sites": {"name": "Sites one"}}));
+}
+
+#[test]
+fn a_shared_file_deleted_since_is_written_again_without_the_fields_left_out() {
+    let mut s = new_session(Project::default());
+    s.map_mut().add_dataset(places("Sites", "private"));
+    let dir = Dir::new("Share-Fields-Deleted");
+    let (page, zip) = (dir.0.join("Map.html"), dir.0.join("Layer.zip"));
+    s.run("share.webMap", &json!({"path": &page, "fields": [{"layer": "Sites", "fields": ["name"]}]})).unwrap();
+    s.run("share.webLayer", &json!({"layer": "Sites", "path": &zip, "fields": ["name"]})).unwrap();
+    std::fs::remove_file(&page).unwrap();
+    std::fs::remove_file(&zip).unwrap();
+    s.run("share.saveWebMap", &json!({})).unwrap();
+    s.run("share.replaceWebLayer", &json!({})).unwrap();
+    assert_eq!(shared(&page), json!({"Sites": {"name": "Sites one"}}));
+    assert_eq!(in_web_layer(&zip), vec![json!({"name": "Sites one"}); 3]);
 }
 
 #[cfg(unix)]

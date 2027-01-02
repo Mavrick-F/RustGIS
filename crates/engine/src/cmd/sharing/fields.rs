@@ -249,6 +249,9 @@ pub fn to_choose(s: &Session, layer: Option<u32>) -> Result<Fields, String> {
 pub(crate) struct Written {
     count: u64,
     files: HashMap<PathBuf, (u64, Fields)>,
+    /// The key each path had when it was last written, for when its file is gone: a name on the disk
+    /// can't be asked for then.
+    keys: HashMap<String, PathBuf>,
 }
 
 /// One key for a file, however its path is written: by its name on the disk where it exists, as
@@ -259,7 +262,7 @@ fn key(path: &str) -> PathBuf {
     {
         let target = rustgis_data::io::link_target(Path::new(path));
         let path = target.as_deref().unwrap_or(Path::new(path));
-        let on_disk = std::fs::canonicalize(path).ok().or_else(|| super::canonical_parent_key(path));
+        let on_disk = std::fs::canonicalize(path).ok().map(|p| super::upload_lock_key(&p)).or_else(|| super::canonical_parent_key(path));
         on_disk.unwrap_or_else(|| super::upload_lock_key(path))
     }
     #[cfg(target_arch = "wasm32")]
@@ -269,21 +272,25 @@ fn key(path: &str) -> PathBuf {
 impl Written {
     pub(super) fn record(&mut self, path: &str, fields: Option<Fields>) {
         let Some(mut fields) = fields else { return };
-        let key = key(path);
         fields.layers.append(&mut fields.hidden);
         // A layer hidden this time keeps its choice for when it is shown and saved again.
-        if let Some((_, was)) = self.files.remove(&key).filter(|(_, was)| was.map == fields.map) {
-            let hidden = was.layers.into_iter().filter(|w| !fields.layers.iter().any(|l| l.same_layer(w)));
-            let hidden: Vec<_> = hidden.collect();
+        if let Some((_, was)) = self.at(path).filter(|(_, was)| was.map == fields.map) {
+            let hidden = was.layers.iter().filter(|w| !fields.layers.iter().any(|l| l.same_layer(w)));
+            let hidden: Vec<_> = hidden.cloned().collect();
             fields.layers.extend(hidden);
         }
         self.count += 1;
+        let key = key(path);
+        self.keys.insert(path.to_string(), key.clone());
         self.files.insert(key, (self.count, fields));
     }
 
     /// The last write of `path`. The disk is asked only when there is something to find.
     fn at(&self, path: &str) -> Option<&(u64, Fields)> {
-        if self.files.is_empty() { None } else { self.files.get(&key(path)) }
+        if self.files.is_empty() {
+            return None;
+        }
+        self.files.get(&key(path)).or_else(|| self.files.get(self.keys.get(path)?))
     }
 
     /// Which write of `path` was the last, to tell whether another has come since.
