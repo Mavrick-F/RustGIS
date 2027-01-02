@@ -1169,7 +1169,7 @@ struct Remaps {
     /// used); one plain notice says them all.
     ground_ignored: Vec<(GroundStep, usize)>,
     empty: Vec<(String, f64, f64)>,
-    emptied: Option<String>,
+    remap_values: Vec<(String, bool)>,
     /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
     /// whether that count may include a block's margin cells counted again in the next block.
     past_f32: Vec<(String, usize, bool)>,
@@ -1199,7 +1199,9 @@ impl Remaps {
     /// too).
     fn then(self) -> Then {
         let mut notes: Vec<String> = rasterops::empty_ranges_note(&self.empty).into_iter().collect();
-        notes.extend(self.emptied.map(|name| format!("{name}: the remap left no cells with values")));
+        if let Some((name, _)) = self.remap_values.into_iter().find(|(_, values)| !values) {
+            notes.push(format!("{name}: the remap left no cells with values"));
+        }
         // One notice for the kind, over every step that lost cells.
         let mut past = (Vec::<String>::new(), 0usize, false);
         for (name, n, at_most) in self.past_f32.into_iter().filter(|(_, n, _)| *n > 0) {
@@ -3054,35 +3056,38 @@ fn apply_function(
             Ok(cells)
         }
         "remap" | "threshold" => {
-            let ranges: Vec<(f64, f64, f64)> = if ps(p, "function") == Some("threshold") {
-                let v = f(p, "value").ok_or("value is required")?;
-                vec![(f64::NEG_INFINITY, v, 0.0), (v, f64::INFINITY, 1.0)]
-            } else {
-                p.get("ranges")
-                    .and_then(Value::as_array)
-                    .ok_or("ranges is [[lo, hi, value], …]")?
-                    .iter()
-                    .take(1000)
-                    .map(|x| {
-                        let n: Vec<f64> = x.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
-                        match n.as_slice() {
-                            [lo, hi, v] => Ok((*lo, *hi, *v)),
-                            _ => Err("each range is [lo, hi, value]".to_string()),
-                        }
-                    })
-                    .collect::<Result<_, _>>()?
-            };
+            let ranges = remap_ranges(p)?;
             let remap = rasterops::remap(r, band, &ranges, b(p, "keep").unwrap_or(false))?;
             remaps.empty.extend(remap.empty.into_iter().map(|(lo, hi)| (r.name.clone(), lo, hi)));
             remaps.past_f32.push((r.name.clone(), remap.past_f32, at_most));
-            if !rasterops::has_values(&remap.cells, r.width as usize)? {
-                remaps.emptied.get_or_insert_with(|| r.name.clone());
-            }
+            remaps.remap_values.push((r.name.clone(), rasterops::has_values(&remap.cells, r.width as usize)?));
             Ok(remap.cells)
         }
         "resample" => rasterops::resample_to(r, band, target.ok_or("target (a raster to match) is required")?),
         other => Err(format!("unknown raster function '{other}'")),
     }
+}
+
+fn remap_ranges(p: &Value) -> Result<Vec<(f64, f64, f64)>, String> {
+    let ranges = if ps(p, "function") == Some("threshold") {
+        let v = f(p, "value").ok_or("value is required")?;
+        vec![(f64::NEG_INFINITY, v, 0.0), (v, f64::INFINITY, 1.0)]
+    } else {
+        p.get("ranges")
+            .and_then(Value::as_array)
+            .ok_or("ranges is [[lo, hi, value], …]")?
+            .iter()
+            .take(1000)
+            .map(|x| {
+                let n: Vec<f64> = x.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+                match n.as_slice() {
+                    [lo, hi, v] => Ok((*lo, *hi, *v)),
+                    _ => Err("each range is [lo, hi, value]".to_string()),
+                }
+            })
+            .collect::<Result<_, _>>()?
+    };
+    Ok(ranges)
 }
 
 /// The raster a resample step (`p`) takes the grid of: none for another function. Its size is
@@ -3825,8 +3830,8 @@ struct BlockRemaps {
     ground_ignored: Vec<(GroundStep, usize)>,
     /// The ranges that match nothing, as every block so far found them; `None` before the first.
     empty: Option<Vec<(String, f64, f64)>>,
-    /// Whether every block so far was left with no value, and the raster it was said of.
-    emptied: Option<Option<String>>,
+    /// Whether each remap left any values in the kept cells of any block.
+    remap_values: Vec<(String, bool)>,
     /// Cells past the range of 32-bit floats, by step, added up over the blocks.
     past_f32: Vec<(String, usize, bool)>,
 }
@@ -3880,10 +3885,13 @@ impl BlockRemaps {
                 e
             }
         });
-        self.emptied = Some(match self.emptied.take() {
-            None => r.emptied,
-            Some(all) => all.and(r.emptied),
-        });
+        for (i, (name, valued)) in r.remap_values.into_iter().enumerate() {
+            if let Some((_, any)) = self.remap_values.get_mut(i) {
+                *any |= valued;
+            } else {
+                self.remap_values.push((name, valued));
+            }
+        }
     }
 
     /// What every block's remaps met together.
@@ -3894,7 +3902,7 @@ impl BlockRemaps {
             ground_measured: self.ground_measured,
             ground_ignored: self.ground_ignored,
             empty: self.empty.unwrap_or_default(),
-            emptied: self.emptied.flatten(),
+            remap_values: self.remap_values,
             past_f32: self.past_f32,
             resampled: Vec::new(),
             outside: Vec::new(),
@@ -4103,6 +4111,9 @@ struct ChainStepPlan {
     bm_plan: Option<BandMathPlan>,
     last_use: Option<usize>,
 }
+
+mod pixel_chain;
+use pixel_chain::{pixel_run, runs};
 
 /// Whether `steps` uses none of the multi-input chain fields (`id` or `input`): a legacy chain
 /// whose later steps keep the primary layer's name, as before multi-input chains were added.
@@ -4317,6 +4328,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             }
         }
     }
+    let runs = runs(&planned);
     let uses_chain_features = step_ids.iter().any(Option::is_some)
         || steps.iter().any(|st| st.get("input").is_some_and(|v| !v.is_null()))
         || planned.iter().any(|st| st.bm_plan.as_ref().is_some_and(|bm| !bm.extras.is_empty() || !bm.step_extras.is_empty()));
@@ -4351,29 +4363,35 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 |block, ground, core| {
                     let mut remaps = Remaps::default();
                     let mut cur: Option<Raster> = None;
-                    for (i, st) in planned.iter().enumerate() {
+                    for run in &runs {
                         let input = cur.as_ref().unwrap_or(block);
-                        // Earlier outputs in the remaining halo feed later terrain steps.
-                        let halo: usize = planned
-                            .iter()
-                            .skip(i + 1)
-                            .filter_map(|st| ps(&st.step, "function").and_then(super::in_blocks::function_halo))
-                            .map(|v| v as usize)
-                            .sum();
+                        let first = run.start;
+                        let end = run.end;
+                        let st = planned.get(end - 1).ok_or("missing chain step")?;
+                        let halo: usize =
+                            planned.iter().skip(end).filter_map(|st| super::in_blocks::function_halo(&st.func)).map(|v| v as usize).sum();
                         let kept = [
                             core[0].saturating_sub(halo),
                             core[1].saturating_sub(halo),
                             core[2].saturating_add(halo).min(input.width as usize),
                             core[3].saturating_add(halo).min(input.height as usize),
                         ];
-                        let extras = collect_extra_bands(input, st.bm_plan.as_ref(), &[]);
-                        let pixels = apply_function(input, &st.step, None, &extras, &mut remaps, Some(ground), Some((kept, halo > 0)))
-                            .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
+                        let pixels = if pixel_chain::eligible(st) {
+                            pixel_run(input, &planned, run.clone(), Some(core), &mut remaps)?
+                        } else {
+                            let extras = collect_extra_bands(input, st.bm_plan.as_ref(), &[]);
+                            apply_function(input, &st.step, None, &extras, &mut remaps, Some(ground), Some((kept, halo > 0)))
+                                .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", first + 1, st.func)))?
+                        };
+                        if end == planned.len() {
+                            // The block writer measures the finished bands itself.
+                            input.require_coordinates_coded()?;
+                            met.borrow_mut().add(remaps);
+                            return Ok(pixels);
+                        }
                         cur = Some(derive_function(input, &input.name, &st.step, pixels)?);
                     }
-                    met.borrow_mut().add(remaps);
-                    let cur = cur.ok_or("the chain made no raster")?;
-                    Ok(cur.bands.into_iter().next().map(|b| b.data).unwrap_or_default())
+                    Err("the chain made no raster".into())
                 },
                 shape,
             )?;
@@ -4472,6 +4490,26 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
                 step_out_grids.push(out_grid);
                 mem_steps.push(ChainMemStep { in_grid, out_grid, last_use: st.last_use, extras });
             }
+            // Only the last output of each run is materialized. Translate its uses from step
+            // indices to the run that consumes them, including uses at the start of a fused run.
+            let mut step_runs = vec![0; planned.len()];
+            for (i, run) in runs.iter().enumerate() {
+                if let Some(indices) = step_runs.get_mut(run.clone()) {
+                    indices.fill(i);
+                }
+            }
+            let mem_steps: Vec<_> = mem_steps
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, mut st)| {
+                    let run = runs.get(*step_runs.get(i)?)?;
+                    if run.end != i + 1 {
+                        return None;
+                    }
+                    st.last_use = st.last_use.and_then(|step| step_runs.get(step).copied());
+                    Some(st)
+                })
+                .collect();
             let limit = step_budget_limit;
             if let Err(needed) = chain_peak_eval(&mem_steps, limit.saturating_sub(whole)) {
                 if whole > 0 {
@@ -4500,37 +4538,43 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         let mut final_raster: Option<Raster> = None;
         let mut remaps = Remaps::default();
         let last_idx = planned.len().saturating_sub(1);
-        for (i, st) in planned.iter().enumerate() {
-            let target = loaded_targets.get_mut(i).and_then(Option::take);
+        for run in &runs {
+            let first = run.start;
+            let i = run.end - 1;
+            let st = planned.get(first).ok_or("missing chain step")?;
+            let last = planned.get(i).ok_or("missing chain step")?;
+            let target = loaded_targets.get_mut(first).and_then(Option::take);
             let input: &Raster = match st.input {
                 ChainStepInput::Layer(idx) => loaded_layers.get(idx).ok_or("missing chain input layer")?,
                 ChainStepInput::Step(prev) => step_outputs
                     .get(prev)
                     .and_then(Option::as_deref)
-                    .ok_or_else(|| format!("step {} ({}): earlier step output is not available", i + 1, st.func))?,
+                    .ok_or_else(|| format!("step {} ({}): earlier step output is not available", first + 1, st.func))?,
             };
-            let live_samples: usize = step_outputs.iter().flatten().map(|r| (r.width as usize).saturating_mul(r.height as usize)).sum();
-            let storage = match &st.bm_plan {
-                Some(plan) => {
-                    let step_limit = if uses_chain_features { step_budget_limit } else { rustgis_data::raster::max_samples() };
-                    load_band_math_extras(input, plan, &step_outputs, live_samples.saturating_add(whole), step_limit, &mut remaps)
-                        .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?
-                }
-                None => Vec::new(),
+            let next = if pixel_chain::eligible(st) {
+                let pixels = pixel_run(input, &planned, run.clone(), None, &mut remaps)?;
+                derive_function(input, &input.name, &last.step, pixels)?
+            } else {
+                let live_samples: usize = step_outputs.iter().flatten().map(|r| (r.width as usize).saturating_mul(r.height as usize)).sum();
+                let storage = match &st.bm_plan {
+                    Some(plan) => {
+                        let step_limit = if uses_chain_features { step_budget_limit } else { rustgis_data::raster::max_samples() };
+                        load_band_math_extras(input, plan, &step_outputs, live_samples.saturating_add(whole), step_limit, &mut remaps)
+                            .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?
+                    }
+                    None => Vec::new(),
+                };
+                let extras = collect_extra_bands(input, st.bm_plan.as_ref(), &storage);
+                let pixels = apply_function(input, &st.step, target.as_deref(), &extras, &mut remaps, None, None)
+                    .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
+                record_outside(input, &st.step, &pixels, st.bm_plan.as_ref(), &storage, &mut remaps)
+                    .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
+                // Only a resample takes another raster's grid; otherwise the grid is the current one.
+                derive_function(target.as_deref().unwrap_or(input), &input.name, &st.step, pixels)?
             };
-            let extras = collect_extra_bands(input, st.bm_plan.as_ref(), &storage);
-            let pixels = apply_function(input, &st.step, target.as_deref(), &extras, &mut remaps, None, None)
-                .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
-            record_outside(input, &st.step, &pixels, st.bm_plan.as_ref(), &storage, &mut remaps)
-                .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.func)))?;
-            // Only a resample takes another raster's grid; otherwise the grid is the current one.
-            let next = derive_function(target.as_deref().unwrap_or(input), &input.name, &st.step, pixels)?;
-            drop(extras);
-            drop(storage);
-            drop(target);
             // Drop any earlier step outputs once nothing later references them.
             for (j, prev) in planned.iter().take(i).enumerate() {
-                if prev.last_use == Some(i)
+                if prev.last_use.is_some_and(|use_at| run.contains(&use_at))
                     && let Some(slot) = step_outputs.get_mut(j)
                 {
                     *slot = None;
@@ -4538,7 +4582,7 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             }
             if i == last_idx {
                 final_raster = Some(next);
-            } else if st.last_use.is_some()
+            } else if last.last_use.is_some()
                 && let Some(slot) = step_outputs.get_mut(i)
             {
                 *slot = Some(std::sync::Arc::new(next));

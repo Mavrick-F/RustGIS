@@ -2714,7 +2714,10 @@ standalone Band Math. In a chain that uses neither `id` nor `input`, quoting `la
 underlying raster name after a layer rename) in a later step refers to the previous step's output;
 once any step sets `id` or `input`, quoting `layer` reads the original map layer instead (unless a
 step declares that same `id`, since step `id`s take precedence over map layers of the same name). Step
-outputs are dropped as soon as no later step references them. Whole-read chains that use `id`,
+outputs are dropped as soon as no later step references them. Consecutive Band Math, NDVI,
+Remap, and Threshold steps that read only the current input are evaluated together when no later
+step needs their intermediate outputs. This also works within each block of large files, including
+before and after Slope, Aspect, or Hillshade. Whole-read chains that use `id`,
 `input`, or `bandMath` references to other layers or earlier steps check peak memory across
 whole-read layers, kept outputs, resampled bands and the current output against `rasterSamples`
 before running; chains without those features keep per-step admission, and chains that read in

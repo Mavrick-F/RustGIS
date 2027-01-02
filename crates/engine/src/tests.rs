@@ -31431,9 +31431,8 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         )]
     );
 
-    // 10. Legacy chain admission vs aggregate preflight: two plain `b1` bandMath steps (8 cells
-    // each) are admitted when each step fits (limit 12, aggregate 16), while a chain using `id`
-    // or independent explicit `input` steps past the limit is refused before step 1.
+    // 10. A linear chain of two 8-cell outputs fits in 12 samples even when it names an
+    // intermediate output. The aggregate preflight still refuses an 8-cell output at 7.
     struct ChainLimitGuard;
     impl Drop for ChainLimitGuard {
         fn drop(&mut self) {
@@ -31457,22 +31456,20 @@ fn function_chain_multi_input_overlay_ids_resampling_and_refusals() {
         .unwrap();
     assert_eq!(pixels(&s, &res), vec![0.0, 0.0, 50.0, 100.0, 0.0, 0.0, 50.0, 100.0]);
 
-    let err = s
-        .run(
-            "raster.functionChain",
-            &json!({
-                "layer": "dem",
-                "steps": [
-                    {"function": "bandMath", "id": "a", "expression": "b1"},
-                    {"function": "bandMath", "expression": "b1"}
-                ],
-                "name": "named_refused"
-            }),
-        )
-        .unwrap_err();
-    assert!(err.contains("16") && err.contains("12") && err.contains("project or clip"), "{err}");
+    let named = json!({
+        "layer": "dem",
+        "steps": [
+            {"function": "bandMath", "id": "a", "expression": "b1"},
+            {"function": "bandMath", "expression": "b1"}
+        ],
+        "name": "named_admitted"
+    });
+    let result = s.run("raster.functionChain", &named).unwrap();
+    assert_eq!(pixels(&s, &result), pixels(&s, &res));
 
     crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(7)));
+    let err = s.run("raster.functionChain", &named).unwrap_err();
+    assert!(err.contains("8") && err.contains("7") && err.contains("project or clip"), "{err}");
     let err = s
         .run(
             "raster.functionChain",

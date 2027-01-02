@@ -1374,11 +1374,8 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
         s.run("raster.functionChain", &fits_chain).unwrap();
         assert!(s.map().layer_by_name("fits").is_some());
 
-        // A single-input chain that uses `id` (so `full_res` is false) still keeps the cached
-        // whole-file read in `RUN_READS` (3M) alongside step 1's output (1M) and step 2's output
-        // (1M) = 5M total: under a 4M limit it is refused with the same error as the explicit
-        // first-step `input` variant, while a legacy chain without `id`/`input` keeps its old
-        // admission.
+        // A named linear chain keeps the cached whole-file read (3M) and the output
+        // (1M). Its fused stages fit in 4M with either form of the first step's input.
         let named_implicit = json!({
             "layer": "checks",
             "steps": [
@@ -1403,13 +1400,13 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
             ],
             "name": "legacy_same"
         });
-        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(4_000_000)));
+        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(3_999_999)));
         let e_implicit = s.run("raster.functionChain", &named_implicit).unwrap_err();
         let e_explicit = s.run("raster.functionChain", &named_explicit).unwrap_err();
         assert_eq!(e_implicit, e_explicit);
         assert!(
-            e_implicit.contains("5000000")
-                && e_implicit.contains("4000000")
+            e_implicit.contains("4000000")
+                && e_implicit.contains("3999999")
                 && e_implicit.contains("whole-read layers")
                 && e_implicit.contains("project or clip"),
             "{e_implicit}"
@@ -1418,9 +1415,11 @@ fn function_chain_multi_input_refuses_files_too_large_to_read_whole() {
         s.run("raster.functionChain", &legacy_same).unwrap();
         assert!(s.map().layer_by_name("legacy_same").is_some());
 
-        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(5_000_000)));
+        crate::cmd::workflows::CHAIN_SAMPLE_LIMIT.with(|c| c.set(Some(4_000_000)));
         s.run("raster.functionChain", &named_implicit).unwrap();
+        s.run("raster.functionChain", &named_explicit).unwrap();
         assert!(s.map().layer_by_name("named_implicit").is_some());
+        assert!(s.map().layer_by_name("named_explicit").is_some());
     }
 }
 
@@ -1682,7 +1681,7 @@ fn terrain_notices_and_pixels_agree_across_block_margins() {
     let d = dir("terrain-block-notes");
     let path = d.join("height.tif");
     let (w, h) = (1025, 1025);
-    let mut values = vec![10.0; (w * h) as usize];
+    let mut values: Vec<_> = (0..w * h).map(|i| ((i / w + i % w) % 17) as f32 * 0.01).collect();
     values[511 * w as usize + 383] = -9999.0;
     let dem = Raster::new(
         "height",
@@ -1698,9 +1697,20 @@ fn terrain_notices_and_pixels_agree_across_block_margins() {
     .unwrap();
     let info = rustgis_data::raster::cogwrite::write_file(&dem, 0, &path).unwrap();
     assert_eq!(info.levels, vec![(1025, 1025), (513, 513), (257, 257)]);
-    for (command, p) in [
-        ("raster.function", json!({"layer": "height", "function": "slope", "name": "out"})),
-        ("raster.functionChain", json!({"layer": "height", "steps": [{"function": "slope"}, {"function": "slope"}], "name": "out"})),
+    for (command, p, terrain_count) in [
+        ("raster.function", json!({"layer": "height", "function": "slope", "name": "out"}), 1),
+        ("raster.functionChain", json!({"layer": "height", "steps": [{"function": "slope"}, {"function": "slope"}], "name": "out"}), 2),
+        (
+            "raster.functionChain",
+            json!({"layer": "height", "steps": [
+            {"function": "bandMath", "id": "metres", "expression": "b1 * 0.3048"},
+            {"function": "bandMath", "input": "metres", "expression": "'metres' * 2"},
+            {"function": "slope"},
+            {"function": "remap", "ranges": [[0, 2, 0], [2, 90, 10]]},
+            {"function": "threshold", "value": 5}
+        ], "name": "out"}),
+            1,
+        ),
     ] {
         let mut whole = Session::new(Project::default());
         whole.run("layer.addData", &json!({"path": path})).unwrap();
@@ -1724,7 +1734,7 @@ fn terrain_notices_and_pixels_agree_across_block_margins() {
         assert_eq!(got.bands[0].data, want.bands[0].data, "{command}");
         let notes: Vec<_> = said(&blocked, mark).into_iter().filter(|n| n.contains("clamped boundary")).collect();
         assert_eq!(notes.len(), whole_notes.len(), "{command}: {notes:?}");
-        if command == "raster.function" {
+        if terrain_count == 1 {
             assert_eq!(notes, whole_notes);
             assert!(
                 notes[0].contains("4096 output cells used clamped") && notes[0].contains("8 output cells used the centre"),
@@ -1739,11 +1749,10 @@ fn terrain_notices_and_pixels_agree_across_block_margins() {
 }
 
 /// Cells a chain's band math leaves past the range of 32-bit floats are said in one notice for
-/// the run, with a count: exact when the raster is read whole, and qualified "at most" when it is
-/// read a block at a time after a step over neighbours, whose margins later steps count again.
+/// the run, with a count that excludes the margins of each block.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn chained_band_math_says_cells_past_the_range_once_and_bounds_block_counts() {
+fn chained_band_math_says_cells_past_the_range_once_and_counts_only_block_cores() {
     // 10^37, then 10^37 · 100 = 10^39: past the range. 1 · 10^37 fits, and 10^37 · 1000 doesn't.
     let big = format!("1{}", "0".repeat(37));
     let d = dir("past-f32-chain");
@@ -1801,8 +1810,7 @@ fn chained_band_math_says_cells_past_the_range_once_and_bounds_block_counts() {
     let mark = blocked.notice_mark();
     blocked.run("raster.functionChain", &p).unwrap();
     let bounded: Vec<_> = said(&blocked, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
-    assert_eq!(bounded.len(), 1, "{bounded:?}");
-    assert!(bounded[0].contains("at most") && bounded[0].contains("repeated intermediate tile margins"), "{bounded:?}");
+    assert_eq!(bounded, exact);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2150,8 +2158,7 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
         assert_eq!(reads(), before + 1, "read as before");
         assert!(!raster(&s, "out").tiled, "held, from the file read as before");
     }
-    // A chain that remaps after a step over neighbours reads the file as before, writing nothing,
-    // and the Assistant isn't asked for files for it.
+    // A mixed chain also streams its full-size result and asks for file-write approval.
     struct Live;
     impl crate::policy::Revocation for Live {
         fn allows(&self, _: crate::policy::Effects) -> bool {
@@ -2160,15 +2167,19 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
     }
     let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(900_000));
     let mut s = Session::new(Project::default());
-    s.path = Some(d.join("Fallback.rgis"));
+    s.path = Some(d.join("Mixed.rgis"));
     open(&mut s);
     let p = json!({"layer": "checks", "steps": [{"function": "slope"}, {"function": "threshold", "value": 5}], "name": "out"});
     let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
-    assert!(matches!(s.review(&scope, &crate::policy::Call::command("raster.functionChain", p.clone())), crate::policy::Outcome::Allowed));
+    assert!(matches!(
+        s.review(&scope, &crate::policy::Call::command("raster.functionChain", p.clone())),
+        crate::policy::Outcome::NeedsApproval(_)
+    ));
     let before = reads();
     s.run("raster.functionChain", &p).unwrap();
-    assert_eq!(reads(), before + 1, "read as before");
-    assert!(!d.join("Fallback.rgis.data").exists());
+    assert_eq!(reads(), before, "no whole-file read");
+    assert!(d.join("Mixed.rgis.data/out.tif").is_file());
+    assert!(raster(&s, "out").tiled);
 }
 
 /// A resample of a file too large to hold whose factor the run refuses (#4238) is planned as one

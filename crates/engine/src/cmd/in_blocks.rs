@@ -75,19 +75,13 @@ pub(crate) use super::workflows::chain_has_multi_input;
 
 /// The cells around a block a chain of raster functions (`steps`) over `primary` reads with it:
 /// what each step reads, added, as each works on the one before. `None` when a step doesn't work
-/// in blocks; when any step reads another raster ([`chain_has_multi_input`]); when it remaps or
-/// thresholds after a step over neighbours, as its ranges would then be tested on a block's margin
-/// too, whose cells are made from fewer neighbours than in the whole raster; or when a slope in
+/// in blocks, when any step reads another raster ([`chain_has_multi_input`]), or when a slope in
 /// percent, whose cells past Float32's range are counted where they're kept, isn't its last step.
 pub(crate) fn chain_halo(steps: &[Value], primary: &str, legacy_raster_name: Option<&str>) -> Option<u32> {
     if chain_has_multi_input(steps, primary, legacy_raster_name) {
         return None;
     }
     let function = |st: &Value| st.get("function").and_then(Value::as_str).unwrap_or_default().to_string();
-    let after = steps.iter().skip_while(|st| function_halo(&function(st)) == Some(0));
-    if after.into_iter().any(|st| matches!(function(st).as_str(), "remap" | "threshold")) {
-        return None;
-    }
     let percent = |st: &Value| function(st) == "slope" && st.get("units").and_then(Value::as_str) == Some("percent");
     if steps.iter().rev().skip(1).any(percent) {
         return None;
