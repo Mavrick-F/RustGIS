@@ -9143,7 +9143,7 @@ impl RustGisApp {
                 }
                 let (ext, label) = rustgis_engine::cmd::sharing::KINDS.iter().find(|k| k.0 == kind).map_or(("bin", "File"), |k| (k.1, k.2));
                 let layer_kind = matches!(kind, "webLayer" | "webStyle" | "locator");
-                let given = base.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok());
+                let given = base.get("layer").map(|_| self.session.layer_id(&base)).transpose()?;
                 let layer = given
                     .or(self.session.active_layer)
                     .and_then(|id| self.session.map().layer(id))
@@ -9156,7 +9156,7 @@ impl RustGisApp {
                 let suggested = format!("{name}.{ext}");
                 let owner = dialogs::MapOwner::of(&self.session);
                 let dialog = asks.filter(|dialog| self.dialogs.open == Some(*dialog)).map(|name| self.export_asked(name)).transpose()?;
-                let asked = self.dialogs.share_fields.as_ref().filter(|_| dialog.is_some()).map(|form| form.fields.clone());
+                let asked = self.dialogs.share_fields.as_ref().filter(|_| dialog.is_some()).map(|form| form.asked(&self.session));
                 return self.ask_save(&suggested, &[ext], tl!(label), move |app, picked| {
                     let dialog_ok = export_dialog_answered(app, dialog);
                     if let Some(path) = picked {
@@ -19024,6 +19024,29 @@ mod desktop_path_picker_tests {
             if shown {
                 assert!(!path.exists());
             }
+        }
+    }
+
+    #[test]
+    fn a_hidden_layers_field_deleted_while_the_file_is_picked_stops_the_share() {
+        let dir = tempfile::tempdir().unwrap();
+        for deleted in [true, false] {
+            let path = dir.path().join(format!("{deleted}.html"));
+            let (mut app, inbox, asked) = app_with_path_picker();
+            app.run("ui.share", json!({"kind": "webMap"})).unwrap();
+            app.run("layer.visibility", json!({"layer": "Cities", "visible": false})).unwrap();
+            let mut form = app.dialogs.share_fields.take().unwrap();
+            form.follow(&app.session).unwrap();
+            app.dialogs.share_fields = Some(form);
+            app.run("ui.share", json!({"kind": "webMap", "fields": []})).unwrap();
+            if deleted {
+                app.run("edit.deleteField", json!({"layer": "Cities", "field": "pop_max"})).unwrap();
+            }
+            let purpose = asked.lock().unwrap().last().cloned().unwrap();
+            inbox.lock().unwrap().push(PickedPaths::new(&purpose, vec![path.clone()]));
+            app.take_picked_paths(&egui::Context::default());
+            assert_eq!(app.dialogs.open.is_some(), deleted, "{:?}", app.dialogs.error);
+            assert!(!deleted || !path.exists());
         }
     }
 

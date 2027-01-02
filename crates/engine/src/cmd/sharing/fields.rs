@@ -123,9 +123,8 @@ impl Fields {
 
     /// Whether `other` has the same layers with the same fields, ticked or not.
     pub fn same_fields(&self, other: &Self) -> bool {
-        self.map == other.map
-            && self.layers.len() == other.layers.len()
-            && self.layers.iter().zip(&other.layers).all(|(a, b)| a.same_fields(b))
+        let same = |a: &[LayerFields], b: &[LayerFields]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_fields(b));
+        self.map == other.map && same(&self.layers, &other.layers) && same(&self.hidden, &other.hidden)
     }
 
     /// Whether these are of the session's active map.
@@ -157,21 +156,20 @@ impl Fields {
 
     /// The `fields` of `share.webMap`, which names the layers some were left out of.
     pub fn given_for_map(&self) -> Value {
-        self.layers.iter().filter(|l| !l.whole()).map(|l| json!({"layer": l.layer, "fields": l.names()})).collect()
+        self.layers.iter().chain(&self.hidden).filter(|l| !l.whole()).map(|l| json!({"layer": l.layer, "fields": l.names()})).collect()
     }
 
-    /// [`Self::given_for_map`] with what was chosen for layers of `s`'s map `hidden` since, for when
-    /// they are shown and the map is saved again.
-    pub fn given_with_hidden(&self, s: &Session, hidden: &[LayerFields]) -> Value {
-        let mut all = self.clone();
-        for was in hidden.iter().filter(|_| self.same_map(s)) {
+    /// These, with what was chosen for layers of `s`'s map `hidden` since, for when they are shown and
+    /// the map is saved again.
+    pub fn with_hidden(mut self, s: &Session, hidden: &[LayerFields]) -> Self {
+        for was in hidden.iter().filter(|_| self.map == s.map().instance_id()) {
             if let Some(l) = s.map().layer(was.layer).filter(|l| l.instance_id() == was.instance) {
                 let mut now = LayerFields::of(l);
                 now.follow(was);
-                all.layers.push(now);
+                self.hidden.push(now);
             }
         }
-        all.given_for_map()
+        self
     }
 
     /// The `fields` of `share.webLayer`, null for every field.
@@ -341,6 +339,7 @@ pub(super) fn again(s: &Session, kind: &str, p: &Value, q: &mut Value) -> Result
         q["fields"] = given.clone();
         return Ok(());
     }
+    let Some(mut now) = chosen(s, kind, q)? else { return Ok(()) };
     let Some(path) = q.get("path").and_then(Value::as_str) else { return Ok(()) };
     let Some((_, was)) = s.shared_fields.at(path) else {
         if s.shared_fields.files.values().all(|(_, f)| f.whole()) {
@@ -353,7 +352,6 @@ pub(super) fn again(s: &Session, kind: &str, p: &Value, q: &mut Value) -> Result
     if was.whole() {
         return Ok(());
     }
-    let Some(mut now) = chosen(s, kind, q)? else { return Ok(()) };
     for l in &mut now.layers {
         let Some(was) = was.layers.iter().find(|w| was.map == now.map && w.same_fields(l)) else {
             return Err(format!(

@@ -39,9 +39,14 @@ impl Form {
         to_choose(s, self.layer.map(|l| l.0))
     }
 
+    /// What is chosen, also for the layers hidden since the dialog opened.
+    pub(crate) fn asked(&self, s: &Session) -> Fields {
+        self.fields.clone().with_hidden(s, &self.hidden)
+    }
+
     /// Takes up what the map's layers are now, as the dialog doesn't stop work on the map. What was
     /// ticked stays so; a field new to a layer some were left out of starts left out.
-    fn follow(&mut self, s: &Session) -> Result<(), String> {
+    pub(crate) fn follow(&mut self, s: &Session) -> Result<(), String> {
         if self.revision == s.revision && self.fields.same_map(s) {
             return Ok(());
         }
@@ -62,9 +67,10 @@ impl Form {
     }
 }
 
-/// Whether the map still has the layers and fields that `asked` was chosen from.
+/// Whether the map still has the layers and fields that `asked` was chosen from, hidden ones too.
 pub(crate) fn still_shown(app: &RustGisApp, asked: &Fields) -> bool {
-    let now = app.dialogs.share_fields.as_ref().and_then(|form| form.now(&app.session).ok());
+    let s = &app.session;
+    let now = app.dialogs.share_fields.as_ref().and_then(|form| Some(form.now(s).ok()?.with_hidden(s, &form.hidden)));
     now.is_some_and(|now| now.same_fields(asked))
 }
 
@@ -112,7 +118,7 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) -> bool {
     });
     let mut params = match form.layer {
         Some((id, _)) => json!({"kind": "webLayer", "layer": id, "fields": form.fields.given_for_layer()}),
-        None => json!({"kind": "webMap", "fields": form.fields.given_with_hidden(&app.session, &form.hidden)}),
+        None => json!({"kind": "webMap", "fields": form.asked(&app.session).given_for_map()}),
     };
     app.dialogs.share_fields = Some(form);
     let web = app.services.download.is_some();

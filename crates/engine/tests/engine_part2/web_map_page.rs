@@ -364,6 +364,20 @@ fn a_shared_file_gone_since_is_asked_about_when_fields_were_left_out() {
 }
 
 #[test]
+fn fields_left_out_of_a_map_dont_stop_the_kinds_that_have_none_to_choose() {
+    let mut s = new_session(Project::default());
+    s.map_mut().add_dataset(places("Sites", "private"));
+    let ring = [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.0, 0.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+    let mut lots = Dataset::new("Lots", GeometryType::Polygon, Vec::new());
+    lots.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+    s.map_mut().add_dataset(lots);
+    let dir = Dir::new("share-fields-scene");
+    s.run("share.webScene", &json!({"path": dir.0.join("scene.gltf")})).unwrap();
+    s.run("share.webMap", &json!({"path": dir.0.join("map.html"), "fields": [{"layer": "Sites", "fields": []}]})).unwrap();
+    s.run("share.saveWebScene", &json!({})).unwrap();
+}
+
+#[test]
 fn a_web_layers_file_answers_only_for_the_layer_it_has() {
     let mut s = new_session(Project::default());
     for name in ["Sites", "Wells", "Roads"] {
