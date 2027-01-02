@@ -399,6 +399,10 @@ fn georef_step(app: &mut RustGisApp, redo: bool) -> Result<(), String> {
         w.georef_crs_pref = step.crs_pref;
     }
     if moved {
+        // An Apply's fit is of the transformation it was asked with.
+        if w.transform != step.transform && w.result.as_ref().is_some_and(is_fit_answer) {
+            (w.result, w.georef_answered) = (None, None);
+        }
         w.transform = step.transform.clone();
     }
     w.georef_history.base =
@@ -435,53 +439,50 @@ fn georef_history_forget(w: &mut Workflow) {
 /// cell being typed or a mark being dragged makes one fit, not one per key or frame.
 const GEOREF_SETTLE: f64 = 0.4;
 
-/// What the pane's automatic fit is made of: the scan's layer, the transformation chosen, the points as typed and their system.
+/// What the pane's automatic fit is made of: the scan's layer, the points as typed and their system. The transformation chosen is
+/// not: the fit is of every transformation the points allow, and choosing one reads its row of the answer (#6503).
 #[derive(Clone, PartialEq)]
 struct GeorefFitInputs {
     layer: String,
-    transform: String,
     rows: GeorefRows,
     crs: Crs,
 }
 
 impl GeorefFitInputs {
     fn of(app: &RustGisApp) -> Self {
-        Self {
-            layer: app.workflow.layer.clone(),
-            transform: app.workflow.transform.clone(),
-            rows: app.workflow.georef.clone(),
-            crs: georef_entry_crs(app),
-        }
+        Self { layer: app.workflow.layer.clone(), rows: app.workflow.georef.clone(), crs: georef_entry_crs(app) }
     }
 
     /// Whether the pane holds these inputs now, looked at without copying the table.
     fn is(&self, app: &RustGisApp) -> bool {
         let w = &app.workflow;
-        self.held_by(&w.layer, &w.transform, &w.georef, georef_entry_crs(app))
+        self.held_by(&w.layer, &w.georef, georef_entry_crs(app))
     }
 
     /// The same, for a caller that keeps a part of the pane's state borrowed (`crs` is the points' system now).
-    fn held_by(&self, layer: &str, transform: &str, rows: &GeorefRows, crs: Crs) -> bool {
-        self.layer == layer && self.transform == transform && self.rows == *rows && self.crs == crs
+    fn held_by(&self, layer: &str, rows: &GeorefRows, crs: Crs) -> bool {
+        self.layer == layer && self.rows == *rows && self.crs == crs
     }
 }
 
 /// The automatic fit asked of `inputs`, and how it ended: `None` while it is made, an error when it can't be (an empty one is
-/// nothing to say: no points yet, or Shift and scale only, which fits nothing).
+/// nothing to say: no points yet, or Shift and scale only, which fits nothing). It is a comparison of every transformation the points
+/// allow (`compare`), and `answer` is the row of the one chosen (`for_choice`), read again when another is chosen.
 struct GeorefAuto {
     inputs: GeorefFitInputs,
+    /// What the comparison answered, once it has landed.
+    compare: Option<Value>,
+    /// The transformation `answer` is the row of.
+    for_choice: String,
     answer: Option<Result<Value, String>>,
-    /// It was stopped (Cancel, a read it waited behind, or a worker that couldn't start): it waits for a point, the layer or the points' system to change, not for
-    /// another transformation.
-    stopped: bool,
 }
 
 impl GeorefAuto {
-    /// Whether this answer is of what the pane holds now.
+    /// Whether this answer is of what the pane holds now. A fit that was stopped (Cancel, a read it waited behind, or a worker that
+    /// couldn't start) waits for a point, the layer or the points' system to change, not for another transformation.
     fn holds(&self, app: &RustGisApp) -> bool {
         let w = &app.workflow;
-        let transform = if self.stopped { &self.inputs.transform } else { &w.transform };
-        self.inputs.held_by(&w.layer, transform, &w.georef, georef_entry_crs(app))
+        self.inputs.held_by(&w.layer, &w.georef, georef_entry_crs(app))
     }
 }
 
@@ -574,9 +575,6 @@ pub struct Workflow {
     /// The row the pointer is over in the table, and the row of the mark it is over on the map, as of the last frame (#5794).
     georef_hover_row: Option<usize>,
     georef_hover_mark: Option<usize>,
-    /// What the latest Compare All was asked of (layer, transformation, points): its CRS note shows beside the points while the
-    /// table still holds them.
-    georef_fit: Option<(String, String, GeorefRows)>,
     /// The fit the pane made by itself of its points (#6267), and the inputs as of the last frame, and the time they last changed.
     georef_auto: Option<GeorefAuto>,
     georef_seen: Option<(GeorefFitInputs, f64)>,
@@ -585,8 +583,10 @@ pub struct Workflow {
     georef_drawn_pass: Option<u64>,
     /// The user hid the points table under the map: the dock doesn't show it, though there are points.
     georef_table_hidden: bool,
-    /// The inputs the latest Compare All, Apply or Fit To Map View was asked of: an answer that lands after they changed isn't shown.
+    /// The inputs the latest Apply or Fit To Map View was asked of: an answer that lands after they changed isn't shown.
     georef_asked: Option<GeorefFitInputs>,
+    /// The transformation chosen when `georef_asked` was asked: not one of its inputs, but an Apply's fit is of it.
+    georef_asked_with: String,
     /// The latest automatic fit asked: only its answer is kept (Apply's attempts have `georef_request`, so one never drops the other).
     #[cfg(not(target_arch = "wasm32"))]
     georef_auto_request: u64,
@@ -626,7 +626,7 @@ pub struct Workflow {
     /// may be shown there.
     #[cfg(not(target_arch = "wasm32"))]
     measure_request: (u64, bool),
-    /// The Georeference section's latest attempt (Compare All or Apply, a refused one too):
+    /// The Georeference section's latest attempt (an Apply, a refused one too):
     /// only its answer may be shown there.
     #[cfg(not(target_arch = "wasm32"))]
     georef_request: u64,
@@ -1134,64 +1134,189 @@ fn georef_forget_undone(app: &mut RustGisApp) {
         return;
     }
     if georef_answered_changed(app) {
-        (app.workflow.result, app.workflow.georef_answered, app.workflow.georef_fit) = (None, None, None);
+        (app.workflow.result, app.workflow.georef_answered) = (None, None);
     }
 }
 
-/// Whether `r` is what `raster.gcpFit` answers: one transformation's residuals, or a row per transformation.
+/// Whether `r` is what `raster.gcpFit` answers for one transformation: its residuals.
 fn is_fit_answer(r: &Value) -> bool {
-    r["residuals"].is_array() || r["transforms"].is_array()
+    r["residuals"].is_array()
 }
 
-/// The residuals of the automatic fit, while it was made of the inputs the pane holds now.
+/// Where the errors of each point are read from while the pane holds the inputs they were made of: the automatic fit's, or, when
+/// that has none (a spline past the bound, a stopped fit), Apply's answer, while it is of these points. The map's lines and the dock's
+/// table read the same.
+#[derive(Clone, Copy)]
+enum ResidualsFrom {
+    Auto,
+    Apply,
+}
+
+fn georef_residuals_from(app: &RustGisApp) -> Option<ResidualsFrom> {
+    let w = &app.workflow;
+    let auto = w.georef_auto.as_ref().filter(|a| a.holds(app) && georef_entry_error(app).is_none());
+    if auto.and_then(|a| a.answer.as_ref()?.as_ref().ok()?["residuals"].as_array()).is_some() {
+        return Some(ResidualsFrom::Auto);
+    }
+    (georef_applied_to_these(app) && w.result.as_ref().is_some_and(is_fit_answer)).then_some(ResidualsFrom::Apply)
+}
+
+/// The errors of each point from `from`, read off the two fields that hold them (so a caller can keep the rest of the pane's state
+/// to itself while it holds them).
+fn residuals_in<'a>(auto: &'a Option<GeorefAuto>, result: &'a Option<Value>, from: Option<ResidualsFrom>) -> Option<&'a Vec<Value>> {
+    match from? {
+        ResidualsFrom::Auto => auto.as_ref()?.answer.as_ref()?.as_ref().ok()?["residuals"].as_array(),
+        ResidualsFrom::Apply => result.as_ref()?["residuals"].as_array(),
+    }
+}
+
 fn georef_residuals(app: &RustGisApp) -> Option<&Vec<Value>> {
-    let auto = app.workflow.georef_auto.as_ref().filter(|a| a.holds(app) && georef_entry_error(app).is_none())?;
-    auto.answer.as_ref()?.as_ref().ok()?["residuals"].as_array()
+    residuals_in(&app.workflow.georef_auto, &app.workflow.result, georef_residuals_from(app))
 }
 
-/// Why the points can't be fitted by themselves, or the fit to ask (`None`: nothing to fit, and nothing to say).
+/// Whether the points, the layer and the system are those Apply was asked with, and the transformation the one it was asked with.
+fn georef_applied_to_these(app: &RustGisApp) -> bool {
+    let w = &app.workflow;
+    georef_entry_error(app).is_none()
+        && w.georef_asked_with == w.transform
+        && w.georef_asked.as_ref().is_some_and(|a| a.held_by(&w.layer, &w.georef, georef_entry_crs(app)))
+}
+
+/// What a transformation the points can't take yet needs, as the pane says it.
+fn georef_need(need: rustgis_engine::analysis::georef::Need) -> String {
+    use rustgis_engine::analysis::georef::Need;
+    match need {
+        Need::Points(n) => crate::i18n::fmt("Switch on {n} points to see the fit", &[("n", &n.to_string())]),
+        Need::TooMany(max) => crate::i18n::fmt("A fit takes at most {max} points", &[("max", &max.to_string())]),
+        // A spline is an n³ solve with no Cancel inside the engine, and the pane asks again at every pause: a bigger one is left to
+        // Apply (in the browser it would also hold the window).
+        Need::SplineTooMany(max) => {
+            crate::i18n::fmt("Use Apply: a spline of more than {max} points isn't fitted here by itself", &[("max", &max.to_string())])
+        }
+    }
+}
+
+/// Whether the selector lets `id` be chosen. Too few points (or too many) can't be fitted by Apply either; a spline past the bound
+/// only isn't fitted by the pane by itself, and Apply takes it, so it stays a choice (its note says so, and the summary says it again).
+fn georef_selectable(rows: &GeorefRows, id: &str) -> bool {
+    use rustgis_engine::analysis::georef::{Kind, Need, feasible};
+    let on = rows.iter().filter(|r| r.0).count();
+    Kind::parse(id).is_none_or(|kind| !matches!(feasible(kind, on, rows.len()), Err(Need::Points(_) | Need::TooMany(_))))
+}
+
+/// The transformations the points can take as they are, by the points switched on and the rows in all.
+fn georef_feasible(rows: &GeorefRows) -> Vec<rustgis_engine::analysis::georef::Kind> {
+    use rustgis_engine::analysis::georef::{Kind, feasible};
+    let on = rows.iter().filter(|r| r.0).count();
+    Kind::ALL.into_iter().filter(|k| feasible(*k, on, rows.len()).is_ok()).collect()
+}
+
+/// Why the points can't be fitted by themselves, or the comparison to ask (`None`: nothing to fit, and nothing to say).
 fn georef_fit_params(app: &RustGisApp) -> Result<Option<Value>, String> {
+    use rustgis_engine::analysis::georef::{Kind, feasible};
     let rows = &app.workflow.georef;
-    let choice = GEOREF_CHOICES.iter().find(|(label, _)| *label == app.workflow.transform).map_or("", |(_, id)| *id);
-    // Shift and scale only fits nothing, so there is no error to see.
-    if rows.is_empty() || choice == "shift" {
+    if rows.is_empty() {
         return Ok(None);
     }
+    let choice = GEOREF_CHOICES.iter().find(|(label, _)| *label == app.workflow.transform).map_or("", |(_, id)| *id);
     let pts = georef_points(rows).map_err(|(point, field)| {
         let field = georef_heads(georef_entry_crs(app))[field].clone();
         crate::i18n::fmt("Point {n}: {field} isn't a number", &[("n", &point.to_string()), ("field", &field)])
     })?;
     let on = rows.iter().filter(|r| r.0).count();
-    let transform = georef_transform(choice, on);
-    // Fewer than the transformation fixes: the engine would refuse it, at every pause in the typing.
-    let needs = transform.and_then(rustgis_engine::analysis::georef::Kind::parse).map_or(2, |kind| kind.min_points()).max(2);
-    if on < needs {
-        return Err(crate::i18n::fmt("Switch on {n} points to see the fit", &[("n", &needs.to_string())]));
+    let kinds = georef_feasible(rows);
+    if kinds.is_empty() {
+        // Shift and scale only fits nothing, so it has nothing to say of too few points; another says what it needs.
+        let Some(kind) = georef_transform(choice, on).and_then(Kind::parse) else {
+            // Nothing to say of the points, but a table past the limit is said for this choice too, as for the others.
+            return match feasible(Kind::Similarity, on, rows.len()) {
+                Err(need @ rustgis_engine::analysis::georef::Need::TooMany(_)) => Err(georef_need(need)),
+                _ => Ok(None),
+            };
+        };
+        return Err(feasible(kind, on, rows.len()).err().map_or_else(String::new, georef_need));
     }
-    let max = rustgis_engine::analysis::georef::MAX_POINTS;
-    if rows.len() > max {
-        return Err(crate::i18n::fmt("A fit takes at most {max} points", &[("max", &max.to_string())]));
-    }
-    // A spline is an n³ solve with no Cancel inside the engine, and the pane asks again at every pause: a bigger one is left to
-    // Compare All and Apply (in the browser it would also hold the window).
-    let most = rustgis_engine::analysis::georef::MAX_SPLINE_LEAVE_ONE_OUT;
-    if transform == Some("spline") && on > most {
-        return Err(crate::i18n::fmt(
-            "Use Compare All or Apply: a spline of more than {max} points isn't fitted here by itself",
-            &[("max", &most.to_string())],
-        ));
-    }
-    // In the browser the leave-one-out refits are as many as the points and would hold the window too.
+    let ids: Vec<&str> = kinds.iter().map(|k| k.id()).collect();
+    // In the browser the leave-one-out refits are as many as the points and would hold the window too: no recommendation there.
     Ok(Some(if cfg!(target_arch = "wasm32") {
-        json!({"points": pts, "transform": transform, "leaveOneOut": false})
+        json!({"points": pts, "compare": true, "transforms": ids, "residuals": true, "leaveOneOut": false})
     } else {
-        json!({"points": pts, "transform": transform})
+        json!({"points": pts, "compare": true, "transforms": ids, "residuals": true})
     }))
+}
+
+/// What the transformation selector shows of each choice (in the order of [`GEOREF_CHOICES`]): its text, with its RMSE in pixels and a
+/// star when it is the recommended one, and why it can't be chosen when the points can't take it (#6503). With no points yet any can be
+/// chosen, and until the comparison lands none shows its RMSE.
+fn georef_choice_notes(app: &RustGisApp) -> Vec<(String, Option<String>)> {
+    use rustgis_engine::analysis::georef::{Kind, Need, feasible};
+    let rows = &app.workflow.georef;
+    let on = rows.iter().filter(|r| r.0).count();
+    let held =
+        app.workflow.georef_auto.as_ref().filter(|a| a.holds(app) && georef_entry_error(app).is_none()).and_then(|a| a.compare.as_ref());
+    GEOREF_CHOICES
+        .iter()
+        .map(|(label, id)| {
+            let name = crate::i18n::shaped(&georef_label(label));
+            // Automatic and Shift and scale only have no fit of their own to compare.
+            let Some(kind) = Kind::parse(id).filter(|_| !rows.is_empty()) else { return (name, None) };
+            if let Err(need) = feasible(kind, on, rows.len()) {
+                let why = match need {
+                    Need::Points(n) => crate::i18n::fmt("Needs {n} points switched on", &[("n", &n.to_string())]),
+                    other => georef_need(other),
+                };
+                return (name, Some(why));
+            }
+            let row = held.and_then(|c| c["transforms"].as_array()?.iter().find(|t| t["transform"].as_str() == Some(*id)));
+            match row {
+                Some(row) => match row["error"].as_str() {
+                    Some(why) => (name, Some(why.to_string())),
+                    None => {
+                        let star = if held.is_some_and(|c| c["recommended"].as_str() == Some(*id)) { " ★" } else { "" };
+                        match row["rmse"]["pixels"].as_f64() {
+                            Some(px) => {
+                                let (name, px) = (&name, georef_px(px, false));
+                                // The error the star is chosen by next to the one at the points: more bending always lowers the
+                                // second, so it alone would rank an exact fit first.
+                                let text = match (row["leaveOneOut"]["pixels"].as_f64(), row["leaveOneOutNote"].is_string()) {
+                                    (Some(out), _) => crate::i18n::fmt(
+                                        "{name}: {px} px, {out} px left out",
+                                        &[("name", name), ("px", &px), ("out", &georef_px(out, false))],
+                                    ),
+                                    (None, true) => crate::i18n::fmt("{name}: {px} px, no left-out error", &[("name", name), ("px", &px)]),
+                                    (None, false) => crate::i18n::fmt("{name}: {px} px", &[("name", name), ("px", &px)]),
+                                };
+                                (text + star, None)
+                            }
+                            None => (name, None),
+                        }
+                    }
+                },
+                None => (name, None),
+            }
+        })
+        .collect()
+}
+
+/// The chosen transformation's fit out of the comparison of the points: its row, or why it has none (empty: nothing to say, as for
+/// Shift and scale only, which fits nothing). `asked` is the engine's id of the transformation (empty: Automatic), as `choice_id` gives
+/// it from the selector's label; a label isn't one.
+fn georef_chosen(compare: &Value, asked: &str, rows: &GeorefRows) -> Result<Value, String> {
+    use rustgis_engine::analysis::georef::{Kind, feasible};
+    let on = rows.iter().filter(|r| r.0).count();
+    let Some(id) = georef_transform(asked, on) else { return Err(String::new()) };
+    let kind = Kind::parse(id).ok_or_else(String::new)?;
+    feasible(kind, on, rows.len()).map_err(georef_need)?;
+    let row = compare["transforms"].as_array().and_then(|all| all.iter().find(|t| t["transform"].as_str() == Some(id)));
+    match row {
+        Some(row) => row["error"].as_str().map_or_else(|| Ok(row.clone()), |why| Err(why.to_string())),
+        None => Err(String::new()),
+    }
 }
 
 /// Starts the fit of the points as they are now: a newer one takes the place of an older one still waiting or made.
 // A spline of up to `MAX_SPLINE_LEAVE_ONE_OUT` points is an n³ solve with no Cancel inside the engine: it holds the read queue for as
-// long as it takes, as an Apply's does, and the next fit takes its place when it ends. A bigger one isn't asked (`georef_fit_params`).
+// long as it takes, as an Apply's does, and the next fit takes its place when it ends. A bigger one isn't asked (`georef_feasible`).
 fn georef_start_fit(app: &mut RustGisApp) {
     let inputs = GeorefFitInputs::of(app);
     let asked = georef_fit_params(app);
@@ -1202,7 +1327,7 @@ fn georef_start_fit(app: &mut RustGisApp) {
         app.workflow.georef_auto_request = app.workflow.georef_auto_request.wrapping_add(1);
     }
     // Held before it starts: a read made here and now lands before `run_georef_fit` returns.
-    app.workflow.georef_auto = Some(GeorefAuto { inputs, answer: None, stopped: false });
+    app.workflow.georef_auto = Some(GeorefAuto { inputs, compare: None, for_choice: String::new(), answer: None });
     let answer = match asked {
         Err(why) => Some(Err(why)),
         Ok(None) => Some(Err(String::new())),
@@ -1220,11 +1345,61 @@ fn georef_start_fit(app: &mut RustGisApp) {
         }
     };
     // A read made here and now has landed already: its answer stays.
-    if let Some(auto) = app.workflow.georef_auto.as_mut().filter(|a| a.answer.is_none())
+    if app.workflow.georef_auto.as_ref().is_some_and(|a| a.answer.is_none())
         && let Some(answer) = answer
     {
-        auto.answer = Some(answer);
+        georef_auto_landed(app, answer);
     }
+}
+
+/// The answer of the automatic fit, kept with the row of the transformation chosen: a comparison is kept whole, an error as it is.
+fn georef_auto_landed(app: &mut RustGisApp, answer: Result<Value, String>) {
+    let choice = app.workflow.transform.clone();
+    let Some(auto) = app.workflow.georef_auto.as_mut() else { return };
+    auto.for_choice = choice.clone();
+    auto.answer = Some(match answer {
+        Ok(compare) => {
+            // For the points it was asked of: the table may have changed since, and comes back with Undo.
+            let chosen = georef_chosen(&compare, &choice_id(&choice), &auto.inputs.rows);
+            auto.compare = Some(compare);
+            chosen
+        }
+        Err(why) => Err(why),
+    });
+}
+
+/// A transformation's label as the id the engine knows it by (empty: Automatic).
+fn choice_id(label: &str) -> String {
+    GEOREF_CHOICES.iter().find(|(l, _)| *l == label).map_or("", |(_, id)| *id).to_string()
+}
+
+/// Another transformation was chosen: its row of the comparison made already is read, and nothing is asked.
+fn georef_rederive(app: &mut RustGisApp) {
+    let choice = app.workflow.transform.clone();
+    // Every frame while a fit is held: nothing is read again when the answer is of this choice already.
+    if !app.workflow.georef_auto.as_ref().is_some_and(|a| a.for_choice != choice) {
+        return;
+    }
+    let id = choice_id(&choice);
+    // No comparison was asked when the points can't take any transformation (or can't be read): what it said is of the choice of that
+    // moment, and is said again for this one. A fit asked and not landed (or stopped) keeps its state.
+    let unasked = if app.workflow.georef_auto.as_ref().is_some_and(|a| a.compare.is_none()) {
+        match georef_fit_params(app) {
+            Err(why) => Some(Err(why)),
+            Ok(None) => Some(Err(String::new())),
+            Ok(Some(_)) => None,
+        }
+    } else {
+        None
+    };
+    let Some(auto) = app.workflow.georef_auto.as_mut() else { return };
+    match (auto.compare.as_ref(), unasked) {
+        (Some(compare), _) => auto.answer = Some(georef_chosen(compare, &id, &auto.inputs.rows)),
+        (None, Some(said)) => auto.answer = Some(said),
+        // Under way or stopped: its answer takes the choice when it lands, and nothing is read again every frame meanwhile.
+        (None, None) => {}
+    }
+    auto.for_choice = choice;
 }
 
 /// An automatic fit numbered `request` landed, or never ran: kept unless a newer one was asked since, and shown only while the
@@ -1234,25 +1409,24 @@ pub(crate) fn georef_fit_ran(app: &mut RustGisApp, request: u64, landed: crate::
     if app.workflow.georef_auto_request != request {
         return;
     }
-    if let Some(auto) = app.workflow.georef_auto.as_mut().filter(|a| a.answer.is_none()) {
-        auto.stopped = matches!(landed, crate::Landed::NotRun(_));
-        auto.answer = Some(match landed {
-            crate::Landed::Ran(r) => r,
-            // Stopped (Cancel, a read it waited behind, or a worker that couldn't start): it stays so until a point, the layer or the points' system changes.
-            crate::Landed::NotRun(why) => Err(crate::i18n::fmt("{why} (change a point to fit again)", &[("why", &why)])),
-        });
+    if app.workflow.georef_auto.as_ref().is_some_and(|a| a.answer.is_none()) {
+        georef_auto_landed(
+            app,
+            match landed {
+                crate::Landed::Ran(r) => r,
+                // Stopped (Cancel, a read it waited behind, or a worker that couldn't start): it stays so until a point, the layer or
+                // the points' system changes.
+                crate::Landed::NotRun(why) => Err(crate::i18n::fmt("{why} (change a point to fit again)", &[("why", &why)])),
+            },
+        );
         app.map.invalidate();
     }
 }
 
-/// An Apply or Compare All answer that holds a fit isn't shown once what it was asked of (`asked`) has changed: no RMSE of old
-/// points beside new ones. Compare All's table of every transformation is of the points alone, so choosing one keeps it.
-fn drop_stale_fit_answer(app: &mut RustGisApp, asked: &GeorefFitInputs) {
-    let w = &app.workflow;
-    let of_the_points = w.result.as_ref().is_some_and(|r| r["transforms"].is_array() && !r["residuals"].is_array());
-    let points_held = asked.layer == w.layer && asked.rows == w.georef && asked.crs == georef_entry_crs(app);
-    if w.result.as_ref().is_some_and(is_fit_answer) && !(of_the_points && points_held) {
-        (app.workflow.result, app.workflow.georef_answered, app.workflow.georef_fit) = (None, None, None);
+/// An Apply answer that holds a fit isn't shown once what it was asked of has changed: no RMSE of old points beside new ones.
+fn drop_stale_fit_answer(app: &mut RustGisApp) {
+    if app.workflow.result.as_ref().is_some_and(is_fit_answer) {
+        (app.workflow.result, app.workflow.georef_answered) = (None, None);
     }
 }
 
@@ -1260,11 +1434,11 @@ fn drop_stale_fit_answer(app: &mut RustGisApp, asked: &GeorefFitInputs) {
 fn georef_autofit(app: &mut RustGisApp, ui: &Ui) {
     let now = ui.input(|i| i.time);
     if !app.workflow.georef_seen.as_ref().is_some_and(|(seen, _)| seen.is(app)) {
-        // What an Apply or Compare All said of the points as they were isn't of these: no RMSE of old points beside new ones.
-        if let Some((seen, _)) = app.workflow.georef_seen.take() {
-            drop_stale_fit_answer(app, &seen);
+        // What an Apply said of the points as they were isn't of these: no RMSE of old points beside new ones.
+        if app.workflow.georef_seen.take().is_some() {
+            drop_stale_fit_answer(app);
         }
-        // A fit still under way is of other points: it is cancelled now, not after the settle, so an Apply or Compare All asked
+        // A fit still under way is of other points: it is cancelled now, not after the settle, so an Apply asked
         // meanwhile doesn't wait behind it. Dropping its pending entry drops its answer, and fits the points again even if the edit
         // is undone within the settle.
         // Whatever fit is in the queue was asked of the points before this change, and one that landed has nothing to cancel (a pending
@@ -1278,7 +1452,11 @@ fn georef_autofit(app: &mut RustGisApp, ui: &Ui) {
     }
     // Read live, not kept with an answer: on a body the points can't be placed on there is nothing to fit, and back on one they can the
     // held fit shows again (or is made).
-    if georef_entry_error(app).is_some() || app.workflow.georef_auto.as_ref().is_some_and(|a| a.holds(app)) {
+    if georef_entry_error(app).is_some() {
+        return;
+    }
+    if app.workflow.georef_auto.as_ref().is_some_and(|a| a.holds(app)) {
+        georef_rederive(app);
         return;
     }
     let since = app.workflow.georef_seen.as_ref().map_or(now, |(_, at)| *at);
@@ -1714,6 +1892,10 @@ fn georef_crs_apply(app: &mut RustGisApp, change: CrsChange, rows: Option<Georef
     }
     w.georef_table_crs = typed.then_some(to);
     if let Some(t) = change.then_transform {
+        // An Apply's fit is of the transformation it was asked with: one set here drops it, as one chosen in the list does.
+        if w.transform != t && w.result.as_ref().is_some_and(is_fit_answer) {
+            (w.result, w.georef_answered) = (None, None);
+        }
         w.transform = t;
     }
     if !same {
@@ -1726,8 +1908,13 @@ fn georef_crs_apply(app: &mut RustGisApp, change: CrsChange, rows: Option<Georef
 /// answered (Cancel leaves it as it was).
 fn georef_transform_changed(app: &mut RustGisApp, before: String) {
     if app.workflow.transform != before && georef_shift(&app.workflow) && has_typed_points(&app.workflow) {
-        let picked = std::mem::replace(&mut app.workflow.transform, before);
+        let picked = std::mem::replace(&mut app.workflow.transform, before.clone());
         georef_crs_request(app, CrsChange { to: Crs::LonLat, follow: false, then_transform: Some(picked) });
+    }
+    // The transformation isn't one of the fit's inputs (the comparison holds them all), so an Apply's answer, or one still on its way,
+    // would stay under another choice: it is of the one it was asked with.
+    if app.workflow.transform != before {
+        drop_stale_fit_answer(app);
     }
 }
 
@@ -1893,7 +2080,7 @@ fn raster_of(map: &rustgis_engine::map::Map, key: (u64, u64)) -> Option<&rustgis
 /// any pending image click in GCP pick mode is cleared (keeping pick mode active), and an attempt still
 /// under way doesn't land here.
 fn forget_georef_answer(w: &mut Workflow) {
-    (w.georef_image, w.georef_fit, w.georef_answered) = (None, None, None);
+    (w.georef_image, w.georef_answered) = (None, None);
     (w.georef_auto, w.georef_seen, w.georef_asked) = (None, None, None);
     georef_end_edit(w);
     if let Some(pick) = w.pick.as_mut().filter(|p| p.purpose == GCP_PURPOSE) {
@@ -2431,21 +2618,9 @@ pub(crate) fn georef_dock_left(app: &mut RustGisApp) {
 /// The control points in the bottom dock: the table, as wide as the dock. The buttons that give them (Add Row, Load and Save Points,
 /// the points' system) stay in the Georeference section, where an empty table is filled.
 pub(crate) fn georef_dock_contents(app: &mut RustGisApp, ui: &mut Ui) {
-    let compared =
-        app.workflow.georef_fit.as_ref().is_some_and(|(layer, _, rows)| *layer == app.workflow.layer && *rows == app.workflow.georef)
-            && app.workflow.result.as_ref().is_some_and(|r| r["transforms"].is_array());
     let heads = georef_heads(georef_entry_crs(app));
-    let crs_now = georef_entry_crs(app);
-    let refused = georef_entry_error(app).is_some();
-    let residuals = app
-        .workflow
-        .georef_auto
-        .as_ref()
-        .filter(|a| {
-            let transform = if a.stopped { &a.inputs.transform } else { &app.workflow.transform };
-            !refused && a.inputs.held_by(&app.workflow.layer, transform, &app.workflow.georef, crs_now)
-        })
-        .and_then(|a| a.answer.as_ref()?.as_ref().ok()?["residuals"].as_array());
+    let from = georef_residuals_from(app);
+    let residuals = residuals_in(&app.workflow.georef_auto, &app.workflow.result, from);
     let emphasis = georef_emphasis(app);
     // Asked once: a table that keeps scrolling to the row would take the scroll from the user.
     let scroll_to = std::mem::take(&mut app.workflow.georef_scroll_to_selected).then_some(app.workflow.georef_selected).flatten();
@@ -2462,8 +2637,13 @@ pub(crate) fn georef_dock_contents(app: &mut RustGisApp, ui: &mut Ui) {
     }
     app.workflow.georef_hover_row = shown.hovered;
     app.workflow.georef_typing = shown.typing;
-    if residuals.is_some() || compared {
-        let note = crate::i18n::fmt("Residuals in map units are in {crs}", &[("crs", &georef_entry_crs(app).label())]);
+    if residuals.is_some() {
+        let crs = georef_entry_crs(app).label();
+        let note = if shown.map_columns {
+            crate::i18n::fmt("Residual (map) and Without (map) are in {crs}", &[("crs", &crs)])
+        } else {
+            crate::i18n::fmt("Residuals in the map's units, in {crs}, need a wider table", &[("crs", &crs)])
+        };
         ui.label(egui::RichText::new(note).small().weak());
     }
     if shown.removed.is_some() || shown.edit.is_some() {
@@ -2507,16 +2687,19 @@ struct TableOut {
     clicked: Option<usize>,
     /// The cell of the table that has the keyboard (#6411).
     typing: Option<(usize, usize)>,
+    /// Whether the columns of the error in the map's units were drawn (they need a wider table).
+    map_columns: bool,
 }
 
 /// Which of the columns of a point's error the table has room for (#6381): the length of the offset is shown whenever the fit is,
 /// and as the dock narrows the columns go in the order of what they say least: the error without the point, then the offsets in
-/// the file's two directions, then the bar.
+/// the file's two directions, then the bar; the residual and the error without the point in the map's units go before all of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ErrorColumns {
     bar: bool,
     offsets: bool,
     without: bool,
+    map: bool,
 }
 
 /// The widths of the table from which each optional column of [`ErrorColumns`] is shown (points; the four cells, the box, the
@@ -2524,6 +2707,7 @@ struct ErrorColumns {
 const BAR_FROM: f32 = 500.0;
 const OFFSETS_FROM: f32 = 600.0;
 const WITHOUT_FROM: f32 = 700.0;
+const MAP_FROM: f32 = 810.0;
 /// Each column of data is as wide as the others from this much, and at most `EVEN_UP_TO` wide.
 const EVEN_FROM: f32 = 90.0;
 const EVEN_UP_TO: f32 = 150.0;
@@ -2531,6 +2715,8 @@ const EVEN_UP_TO: f32 = 150.0;
 const COMPACT_LENGTH: f32 = 44.0;
 const COMPACT_BAR: f32 = 44.0;
 const COMPACT_WITHOUT: f32 = 56.0;
+/// The columns in the map's units are wide enough for their whole headings.
+const COMPACT_MAP: f32 = 80.0;
 /// The bar of the error: its height, and the room it leaves in its column.
 const BAR_HEIGHT: f32 = 8.0;
 const BAR_INSET: f32 = 6.0;
@@ -2538,12 +2724,12 @@ const BAR_INSET: f32 = 6.0;
 impl ErrorColumns {
     /// How many columns of the fit there are: the length, and those that are wanted.
     fn count(self) -> usize {
-        1 + usize::from(self.bar) + usize::from(self.without) + if self.offsets { 2 } else { 0 }
+        1 + usize::from(self.bar) + usize::from(self.without) + if self.offsets { 2 } else { 0 } + if self.map { 2 } else { 0 }
     }
 }
 
 fn georef_error_columns(width: f32) -> ErrorColumns {
-    ErrorColumns { bar: width >= BAR_FROM, offsets: width >= OFFSETS_FROM, without: width >= WITHOUT_FROM }
+    ErrorColumns { bar: width >= BAR_FROM, offsets: width >= OFFSETS_FROM, without: width >= WITHOUT_FROM, map: width >= MAP_FROM }
 }
 
 /// The two numbers of the offset of a point's fit in the file's pixels (column, row), if the fit gave both as numbers.
@@ -2586,6 +2772,24 @@ fn georef_px(v: f64, signed: bool) -> String {
     // What rounds to nothing is written as +0: "-0.00" would read as a fit off to the other side.
     let v = if (v * 10f64.powi(decimals as i32)).round() == 0.0 { 0.0 } else { v };
     if signed { format!("{v:+.decimals$}") } else { format!("{v:.decimals$}") }
+}
+
+/// The length of a point's residual in the map's units, if the fit gave both numbers.
+fn georef_map_error(res: &Value) -> Option<f64> {
+    let a = res["map"].as_array()?;
+    let (x, y) = (a.first()?.as_f64()?, a.get(1)?.as_f64()?);
+    Some(x.hypot(y)).filter(|v| v.is_finite())
+}
+
+/// An error in the map's units as the table writes it: three significant digits below 1000 (a residual in degrees is far below 0.01),
+/// a whole number from there, and an exact fit's in powers of ten, not a row of zeros.
+fn georef_map_units(v: f64) -> String {
+    // Powers of ten at both ends: a value of 1e300 isn't written as 300 digits.
+    if v != 0.0 && (v.abs() < 1e-4 || v.abs() >= 1e9) {
+        return format!("{v:.1e}");
+    }
+    let decimals = if v == 0.0 { 0 } else { (2 - v.abs().log10().floor() as i32).clamp(0, 12) as usize };
+    format!("{v:.decimals$}")
 }
 
 /// The table of control points: a row each, its cells typed, a box to leave a point out, what the fit says of it and the buttons
@@ -2633,20 +2837,21 @@ fn georef_table(
     let even = share / (4 + extras) as f32;
     // With the room for it every column of data is as wide as the others (up to a limit); in a narrow dock the fit's columns keep
     // their small widths and the four cells share what is left, the coordinates, with more digits, taking most of it (#6333).
-    let (length_width, bar_width, without_width, widths) = if even >= EVEN_FROM {
+    let (length_width, bar_width, without_width, map_width, widths) = if even >= EVEN_FROM {
         let each = even.min(EVEN_UP_TO);
-        (each, each, each, [each; 4])
+        (each, each, each, each, [each; 4])
     } else {
         let (length_width, bar_width, without_width) = (COMPACT_LENGTH, COMPACT_BAR, COMPACT_WITHOUT);
         // Their room is kept with the fit or without it, so the cells don't move when the fit lands.
         let fit = length_width
             + if wanted.offsets { 2.0 * length_width } else { 0.0 }
             + if wanted.bar { bar_width } else { 0.0 }
-            + if wanted.without { without_width } else { 0.0 };
+            + if wanted.without { without_width } else { 0.0 }
+            + if wanted.map { 2.0 * COMPACT_MAP } else { 0.0 };
         let room = (share - fit).max(0.0);
         let pixel = (room * 0.22).min(42.0);
         let coordinate = (room / 2.0 - pixel).min(110.0);
-        (length_width, bar_width, without_width, [pixel, pixel, coordinate, coordinate])
+        (length_width, bar_width, without_width, COMPACT_MAP, [pixel, pixel, coordinate, coordinate])
     };
     let mut table = egui_extras::TableBuilder::new(ui)
         .id_salt("wf_gcps")
@@ -2677,6 +2882,9 @@ fn georef_table(
         if e.without {
             table = table.column(egui_extras::Column::exact(without_width));
         }
+        if e.map {
+            table = table.column(egui_extras::Column::exact(map_width)).column(egui_extras::Column::exact(map_width));
+        }
     }
     // The heading of each coordinate is the name of the cells under it, for a screen reader.
     let mut head_ids = Vec::new();
@@ -2701,6 +2909,12 @@ fn georef_table(
                 }
                 if e.without {
                     header.col(|ui| head(ui, tl!("Without"), tl!("Error of this point in the fit made without it, in pixels")));
+                }
+                if e.map {
+                    header.col(|ui| head(ui, tl!("Residual (map)"), tl!("Residual in the map's units")));
+                    header.col(|ui| {
+                        head(ui, tl!("Without (map)"), tl!("Error of this point in the fit made without it, in the map's units"))
+                    });
                 }
             }
         })
@@ -2794,6 +3008,28 @@ fn georef_table(
                             }
                         });
                     }
+                    if e.map {
+                        row.col(|ui| {
+                            if !on {
+                                return;
+                            }
+                            match georef_map_error(res) {
+                                Some(v) => drop(ui.label(egui::RichText::new(georef_map_units(v)).small())),
+                                None if offset.is_some() => dash(ui, tl!("No residual in the map's units")),
+                                None => {}
+                            }
+                        });
+                        row.col(|ui| {
+                            if !on {
+                                return;
+                            }
+                            match (res["leaveOneOut"]["map"].as_f64().filter(|v| v.is_finite()), offset) {
+                                (Some(v), Some(_)) => drop(ui.label(egui::RichText::new(georef_map_units(v)).small())),
+                                (None, Some(_)) => dash(ui, tl!("Not known: the fit without this point isn't made here")),
+                                (_, None) => {}
+                            }
+                        });
+                    }
                 }
                 row.col(|ui| {
                     let name = crate::i18n::fmt("Edit point {n}", &[("n", &(i + 1).to_string())]);
@@ -2822,7 +3058,7 @@ fn georef_table(
     if let Some(i) = remove {
         rows.remove(i);
     }
-    TableOut { edit, removed: remove, hovered, clicked, typing }
+    TableOut { edit, removed: remove, hovered, clicked, typing, map_columns: extra.is_some_and(|e| e.map) }
 }
 
 /// The `transform` a choice sends for `points` control points: none for shift and scale, and for
@@ -3002,12 +3238,12 @@ fn model_ran(app: &mut RustGisApp, landed: crate::Landed) {
     landed_in(app, "models", landed);
 }
 
-/// Starts what a button of the Georeference pane asks (Compare All: `raster.gcpFit`; Apply
-/// and Fit To Map View: `raster.georeference`). Fits, placements and warps grow with the points or raster, so on the desktop they are
+/// Starts what a button of the Georeference pane asks (Apply and Fit To Map View: `raster.georeference`). Fits, placements and warps grow with the points or raster, so on the desktop they are
 /// made on a thread of its own, with Cancel, and shown as they land ([`georef_ran`]); the browser makes them here.
 fn start_georef(app: &mut RustGisApp, command: &'static str, p: Value) {
     app.workflow.georef_answered = None;
     app.workflow.georef_asked = Some(GeorefFitInputs::of(app));
+    app.workflow.georef_asked_with = app.workflow.transform.clone();
     #[cfg(not(target_arch = "wasm32"))]
     {
         (app.workflow.result, app.workflow.error) = (None, None);
@@ -3027,8 +3263,13 @@ pub(crate) fn georef_ran(app: &mut RustGisApp, request: u64, landed: crate::Land
     if app.workflow.georef_request == request {
         landed_in(app, "georeference", landed);
         // The points were edited while it ran: what it says of them isn't of these.
-        if let Some(asked) = app.workflow.georef_asked.clone().filter(|asked| !asked.is(app)) {
-            drop_stale_fit_answer(app, &asked);
+        let changed = app
+            .workflow
+            .georef_asked
+            .as_ref()
+            .is_some_and(|asked| !asked.is(app) || app.workflow.georef_asked_with != app.workflow.transform);
+        if changed {
+            drop_stale_fit_answer(app);
         }
     } else {
         app.map.invalidate();
@@ -4319,7 +4560,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 app.workflow.georef_table_hidden = false;
             }
             refresh_kept_fit(app);
-            heading(ui, "Place a raster on the map");
+            heading(ui, "Scan");
             georef_claim(app);
             georef_crs_settle(app);
             georef_record(&mut app.workflow);
@@ -4348,21 +4589,9 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     Err(e) => show(app, Err(e)),
                 }
             }
-            georef_forget_undone(app);
-            georef_crs_selector(app, ui);
-            if app.workflow.georef.is_empty() {
-                ui.label(egui::RichText::new(tl!("No control points yet.")).small().weak());
-            }
-            ui.horizontal_wrapped(|ui| {
-                // A local engineering drawing's map has no longitude/latitude to pick (#1971).
-                if app.session.map().projection == rustgis_engine::map::Projection::Engineering {
-                    ui.add_enabled(false, egui::Button::new(tl!("Pick on Map")))
-                        .on_disabled_hover_text(tl!("A local engineering drawing's map has no place on the globe to pick points on"));
-                } else {
-                    pick_button(app, ui, GCP_PURPOSE, 2, "Pick on Map");
-                }
-                // A scan laid over the map, not yet fitted, can be put nearer its place by hand first (#5876).
-                if georef_scan_movable(app).is_some() {
+            // A scan laid over the map, not yet fitted, can be put nearer its place by hand first (#5876).
+            if georef_scan_movable(app).is_some() {
+                ui.horizontal_wrapped(|ui| {
                     let flat = georef_move_flat(app);
                     let on = app.workflow.georef_move.is_some();
                     let button = ui
@@ -4400,6 +4629,21 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         // The field is gone with the mode: what was typed in it and not applied goes too.
                         app.workflow.georef_turn = None;
                     }
+                });
+            }
+            heading(ui, "Fit");
+            georef_forget_undone(app);
+            georef_crs_selector(app, ui);
+            if app.workflow.georef.is_empty() {
+                ui.label(egui::RichText::new(tl!("No control points yet.")).small().weak());
+            }
+            ui.horizontal_wrapped(|ui| {
+                // A local engineering drawing's map has no longitude/latitude to pick (#1971).
+                if app.session.map().projection == rustgis_engine::map::Projection::Engineering {
+                    ui.add_enabled(false, egui::Button::new(tl!("Pick on Map")))
+                        .on_disabled_hover_text(tl!("A local engineering drawing's map has no place on the globe to pick points on"));
+                } else {
+                    pick_button(app, ui, GCP_PURPOSE, 2, "Pick on Map");
                 }
                 if ui.button(tl!("Add Row")).on_hover_text(tl!("Type the point's numbers yourself")).clicked() {
                     app.workflow.georef.push((true, Default::default()));
@@ -4499,12 +4743,26 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 app.workflow.transform = GEOREF_DEFAULT.into();
             }
             let transform_before = app.workflow.transform.clone();
+            let notes = georef_choice_notes(app);
+            // The closed box is as narrow as the pane and doesn't wrap: the name only; what each choice gives is in its entry of the
+            // list, and the chosen one's in the summary below.
+            let shown = crate::i18n::shaped(&georef_label(&app.workflow.transform));
             egui::ComboBox::from_id_salt("wf_gt")
-                .selected_text(crate::i18n::shaped(&georef_label(&app.workflow.transform)))
-                .width(180.0)
+                .selected_text(shown)
+                .width(220.0)
                 .show_ui(ui, |ui| {
-                    for o in &choices {
-                        ui.selectable_value(&mut app.workflow.transform, o.clone(), crate::i18n::shaped(&georef_label(o)));
+                    for ((label, id), (text, unavailable)) in GEOREF_CHOICES.iter().zip(&notes) {
+                        let enabled = unavailable.is_none() || georef_selectable(&app.workflow.georef, id);
+                        // What a choice can't do, or needs, is said in the list itself, not only when the pointer rests on it.
+                        let shown = match unavailable {
+                            Some(why) => crate::i18n::fmt("{text} — {why}", &[("text", text), ("why", why)]),
+                            None => text.clone(),
+                        };
+                        let button =
+                            ui.add_enabled(enabled, egui::Button::selectable(app.workflow.transform == *label, shown.as_str()).wrap());
+                        if button.clicked() {
+                            app.workflow.transform = label.to_string();
+                        }
                     }
                 })
                 .response
@@ -4512,9 +4770,26 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             georef_transform_changed(app, transform_before);
             georef_autofit(app, ui);
             let choice = GEOREF_CHOICES.iter().find(|(label, _)| *label == app.workflow.transform).map_or("", |(_, id)| *id);
+            // What the fit of these points says: its RMSE and each point's error, or why there is none to see.
+            let held = app.workflow.georef_auto.as_ref().filter(|a| a.holds(app)).and_then(|a| a.answer.as_ref());
+            // An Apply's answer is this same fit, which it shows.
+            let answered = app.workflow.result.as_ref().is_some_and(|r| r["residuals"].is_array());
+            if let Some(why) = georef_entry_error(app) {
+                ui.label(egui::RichText::new(why).small().weak());
+            } else {
+                match held {
+                    Some(Ok(fit)) if !answered => fit_view(ui, fit),
+                    // A stopped fit's hint isn't shown beside an Apply that worked: it says nothing of that.
+                    Some(Err(why)) if !why.is_empty() && !answered => {
+                        ui.label(egui::RichText::new(why.as_str()).small().weak());
+                    }
+                    _ => {}
+                }
+            }
+
+            heading(ui, "Result");
             ui.horizontal_wrapped(|ui| {
                 let applies = ui.button(tl!("Apply Control Points")).clicked();
-                let compare = ui.button(tl!("Compare All")).clicked();
                 // A scan is adjusted in its own layer; once it is fitted, this makes the definitive layer from its file when the user is satisfied.
                 let scan_layer =
                     georef_active_raster(app).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.is_keepable_scan() && r.georef.is_some());
@@ -4523,7 +4798,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         .add_enabled(choice != "shift", egui::Button::new(tl!("Generate Result")))
                         .on_hover_text(tl!("Make the georeferenced layer from the scan's file with these points"))
                         .clicked();
-                if !(applies || compare || generate) {
+                if !(applies || generate) {
                     return;
                 }
                 // Every attempt is numbered, a refused one too: an older fit still being made doesn't land over it.
@@ -4546,64 +4821,35 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     Ok(pts) => {
                         // Automatic picks by the points in use, as `raster.gcpFit` does.
                         let transform = georef_transform(choice, app.workflow.georef.iter().filter(|r| r.0).count());
-                        if compare {
-                            // An older comparison doesn't show beside these points while this one is made.
-                            app.workflow.result = None;
-                            app.workflow.georef_fit =
-                                Some((app.workflow.layer.clone(), app.workflow.transform.clone(), app.workflow.georef.clone()));
-                            start_georef(app, "raster.gcpFit", json!({"points": pts, "compare": true}));
-                        } else {
-                            match georef_target(app) {
-                                Err(e) => show(app, Err(e)),
-                                Ok((id, layer_name)) => {
-                                    if let Some(t) = transform {
-                                        // The points are in the source's pixels, so each Apply must start from it, not
-                                        // from an earlier warp. A scan keeps its file and the fit in its own layer
-                                        // (`keepSource`); any other raster gets a new layer and keeps its own.
-                                        let scan = app
-                                            .session
-                                            .map()
-                                            .layer(id)
-                                            .and_then(|l| l.raster.as_ref())
-                                            .is_some_and(|r| r.is_keepable_scan());
-                                        let mut p = json!({"layer": id, "points": pts, "transform": t});
-                                        if scan && !generate {
-                                            p["keepSource"] = json!(true);
-                                        } else {
-                                            // Data, not text of the interface: named as the engine names what it adds ("… projected").
-                                            p["name"] = json!(format!("{layer_name} georeferenced"));
-                                        }
-                                        let crs = georef_entry_crs(app);
-                                        if let Some(code) = georef_points_crs_param(crs) {
-                                            p["pointsCrs"] = json!(code);
-                                        }
-                                        start_georef(app, "raster.georeference", p);
+                        match georef_target(app) {
+                            Err(e) => show(app, Err(e)),
+                            Ok((id, layer_name)) => {
+                                if let Some(t) = transform {
+                                    // The points are in the source's pixels, so each Apply must start from it, not
+                                    // from an earlier warp. A scan keeps its file and the fit in its own layer
+                                    // (`keepSource`); any other raster gets a new layer and keeps its own.
+                                    let scan =
+                                        app.session.map().layer(id).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.is_keepable_scan());
+                                    let mut p = json!({"layer": id, "points": pts, "transform": t});
+                                    if scan && !generate {
+                                        p["keepSource"] = json!(true);
                                     } else {
-                                        start_georef(app, "raster.georeference", json!({"layer": id, "points": pts}));
+                                        // Data, not text of the interface: named as the engine names what it adds ("… projected").
+                                        p["name"] = json!(format!("{layer_name} georeferenced"));
                                     }
+                                    let crs = georef_entry_crs(app);
+                                    if let Some(code) = georef_points_crs_param(crs) {
+                                        p["pointsCrs"] = json!(code);
+                                    }
+                                    start_georef(app, "raster.georeference", p);
+                                } else {
+                                    start_georef(app, "raster.georeference", json!({"layer": id, "points": pts}));
                                 }
                             }
                         }
                     }
                 }
             });
-            // What the fit of these points says: its RMSE and each point's error, or why there is none to see.
-            let held = app.workflow.georef_auto.as_ref().filter(|a| a.holds(app)).and_then(|a| a.answer.as_ref());
-            // An Apply's answer is this same fit, which it shows; Compare All's table is of every transformation, so the chosen one's
-            // fit shows above it.
-            let answered = app.workflow.result.as_ref().is_some_and(|r| r["residuals"].is_array());
-            if let Some(why) = georef_entry_error(app) {
-                ui.label(egui::RichText::new(why).small().weak());
-            } else {
-                match held {
-                    Some(Ok(fit)) if !answered => fit_view(ui, fit),
-                    // A stopped fit's hint isn't shown beside an Apply that worked: it says nothing of that.
-                    Some(Err(why)) if !why.is_empty() && !answered => {
-                        ui.label(egui::RichText::new(why.as_str()).small().weak());
-                    }
-                    _ => {}
-                }
-            }
         }
         "change" => {
             heading(ui, "Compare two rasters");
@@ -5585,113 +5831,17 @@ fn result_view(ui: &mut Ui, r: &Value, t: &Tokens) {
     ui.label(egui::RichText::new(short).monospace().small());
 }
 
-/// What `raster.gcpFit` answered: one transform's RMSE and each point's residual, or a row per
-/// transform with the recommended one marked.
+/// What `raster.gcpFit` answered: one transform's RMSE, and why a left-out error is empty when it is. Each point's error is in the dock.
 fn fit_view(ui: &mut Ui, r: &Value) {
-    // Three significant digits: a residual in degrees is far below 0.01; a smaller one (an exact fit's) in
-    // powers of ten, not a row of zeros.
-    let n = |v: &Value| {
-        v.as_f64().map_or(String::new(), |x| {
-            if x != 0.0 && x.abs() < 1e-4 {
-                return format!("{x:.1e}");
-            }
-            let decimals = if x == 0.0 { 0 } else { (2 - x.abs().log10().floor() as i32).clamp(0, 12) as usize };
-            format!("{x:.decimals$}")
-        })
-    };
+    let n = |v: &Value| v.as_f64().map_or(String::new(), georef_map_units);
     let small = |s: String| egui::RichText::new(s).small();
     let pair = |v: &Value| crate::i18n::fmt("{px} px / {map}", &[("px", &n(&v["pixels"])), ("map", &n(&v["map"]))]);
-    let cell = |ui: &mut Ui, v: &Value| drop(ui.label(small(pair(v))));
-    // The comparison is narrow: pixels, and the map's units on hover.
-    let px_cell = |ui: &mut Ui, v: &Value| {
-        ui.label(small(crate::i18n::fmt("{px} px", &[("px", &n(&v["pixels"]))])))
-            .on_hover_text(crate::i18n::fmt("{map} in map units", &[("map", &n(&v["map"]))]));
-    };
-    if let Some(rows) = r["transforms"].as_array() {
-        egui::Grid::new("wf_fit_all").striped(true).spacing(vec2(8.0, 2.0)).show(ui, |ui| {
-            for h in [tl!("Transformation"), tl!("RMSE"), tl!("Left out")] {
-                ui.label(small(h.to_string()).strong());
-            }
-            ui.end_row();
-            for row in rows {
-                let id = row["transform"].as_str().unwrap_or("");
-                let mark = if r["recommended"].as_str() == Some(id) { " ★" } else { "" };
-                ui.label(small(format!("{id}{mark}")));
-                match row["error"].as_str() {
-                    // Why it can't be fitted is said under the table: a long text would widen it past the pane.
-                    Some(_) => {
-                        ui.label(small("–".into()));
-                        ui.label(small("–".into()));
-                    }
-                    None => {
-                        px_cell(ui, &row["rmse"]);
-                        if row["leaveOneOut"].is_null() { drop(ui.label(small("–".into()))) } else { px_cell(ui, &row["leaveOneOut"]) }
-                    }
-                }
-                ui.end_row();
-            }
-        });
-        for row in rows {
-            if let Some(e) = row["error"].as_str() {
-                ui.add(
-                    egui::Label::new(small(crate::i18n::fmt(
-                        "{id}: {error}",
-                        &[("id", row["transform"].as_str().unwrap_or("")), ("error", e)],
-                    )))
-                    .wrap(),
-                );
-            }
-        }
-        // Why a "Left out" cell is empty, once each, as the engine says it.
-        let mut notes: Vec<&str> = rows.iter().filter_map(|row| row["leaveOneOutNote"].as_str()).collect();
-        notes.dedup();
-        for note in notes {
-            ui.label(small(note.to_string()).weak());
-        }
-        return;
-    }
     ui.label(small(crate::i18n::fmt("{id}: RMSE {rmse}", &[("id", r["transform"].as_str().unwrap_or("")), ("rmse", &pair(&r["rmse"]))])));
-    // Only the rows in view are laid out: a fit of the 1000 points the engine takes has a row each.
-    let height = ui.spacing().interact_size.y;
-    let residuals = r["residuals"].as_array().map_or(&[][..], Vec::as_slice);
-    egui_extras::TableBuilder::new(ui)
-        .id_salt("wf_fit_one")
-        .striped(true)
-        .vscroll(true)
-        .max_scroll_height(200.0)
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(egui_extras::Column::exact(40.0))
-        .column(egui_extras::Column::auto())
-        .column(egui_extras::Column::remainder())
-        .header(height, |mut header| {
-            for h in [tl!("Point"), tl!("Residual"), tl!("Left out")] {
-                header.col(|ui| drop(ui.label(small(h.to_string()).strong())));
-            }
-        })
-        .body(|body| {
-            body.rows(height, residuals.len(), |mut row| {
-                let i = row.index();
-                let res = &residuals[i];
-                row.col(|ui| drop(ui.label(small((i + 1).to_string()))));
-                if res.is_null() {
-                    row.col(|ui| drop(ui.label(small("–".into()))));
-                    row.col(|ui| drop(ui.label(small("–".into()))));
-                } else {
-                    // Each residual is an (x, y) offset: its length is what is shown.
-                    let len =
-                        |v: &Value| v.as_array().map_or(0.0, |a| a.iter().filter_map(Value::as_f64).map(|x| x * x).sum::<f64>().sqrt());
-                    row.col(|ui| cell(ui, &json!({"pixels": len(&res["pixels"]), "map": len(&res["map"])})));
-                    row.col(|ui| {
-                        if res["leaveOneOut"].is_null() {
-                            drop(ui.label(small("–".into())));
-                        } else {
-                            cell(ui, &res["leaveOneOut"]);
-                        }
-                    });
-                }
-            });
-        });
-    // Why a "Left out" cell is empty, as the engine says it.
+    if r["leaveOneOut"].is_object() {
+        ui.label(small(crate::i18n::fmt("Left out: {rmse}", &[("rmse", &pair(&r["leaveOneOut"]))])));
+    }
+    // Each point's error is in the dock's table, in pixels and in the map's units: here only the fit's own RMSEs.
+    // Why the error without a point is empty there, as the engine says it.
     if let Some(note) = r["leaveOneOutNote"].as_str() {
         ui.label(small(note.to_string()).weak());
     }
@@ -6751,7 +6901,12 @@ mod tests {
 
     /// The automatic fit as if it had been made of the pane's inputs now, with `fit` as its answer.
     fn held_fit(app: &mut RustGisApp, fit: Value) {
-        app.workflow.georef_auto = Some(GeorefAuto { inputs: GeorefFitInputs::of(app), answer: Some(Ok(fit)), stopped: false });
+        app.workflow.georef_auto = Some(GeorefAuto {
+            inputs: GeorefFitInputs::of(app),
+            compare: None,
+            for_choice: app.workflow.transform.clone(),
+            answer: Some(Ok(fit)),
+        });
     }
 
     fn four_points(app: &mut RustGisApp) {
@@ -6810,35 +6965,84 @@ mod tests {
             row.0 = false;
         }
         assert!(settled(&mut app, 20.0).is_some_and(|a| a.is_err_and(|why| !why.is_empty())), "one point switched on");
-        four_points(&mut app);
-        app.workflow.transform = "Shift and scale only".into();
-        assert_eq!(settled(&mut app, 30.0), Some(Err(String::new())), "Shift and scale fits nothing, and says nothing");
         app.workflow.georef.clear();
         app.workflow.transform = "Affine".into();
         assert_eq!(settled(&mut app, 40.0), Some(Err(String::new())), "no points, nothing to say");
         assert_eq!(app.reads.georef_fits_live(), 0, "no fit was asked of any of them");
     }
 
-    /// #6267: a spline of more points than its leave-one-out is made for is left to Compare All and Apply: no fit is asked by itself.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// #6267, #6503: a spline of more points than its leave-one-out is made for is left to Apply: the comparison the pane asks by itself
+    /// doesn't list it, and when it is the transformation chosen the pane says why it has no fit.
     #[test]
-    fn a_big_spline_asks_for_no_fit_by_itself() {
+    fn a_big_spline_is_left_out_of_the_comparison_asked_by_itself() {
         let mut app = RustGisApp::with_sample();
-        app.reads_off_frame = true;
         let most = rustgis_engine::analysis::georef::MAX_SPLINE_LEAVE_ONE_OUT;
-        app.workflow.georef = (0..=most)
-            .map(|i| (true, [i.to_string(), (i * 7 % 13).to_string(), format!("{}", 10.0 + i as f64 * 0.01), "50.0".into()]))
-            .collect();
-        app.workflow.transform = "Thin Plate Spline".into();
-        autofit_at(&mut app, 10.0);
-        autofit_at(&mut app, 11.0);
-        let said = app.workflow.georef_auto.as_ref().and_then(|a| a.answer.clone());
-        assert!(said.is_some_and(|a| a.is_err_and(|why| why.contains("250"))), "it says why");
-        assert_eq!(app.reads.georef_fits_live(), 0, "and no fit was asked");
-        app.workflow.georef.truncate(most);
-        autofit_at(&mut app, 12.0);
-        autofit_at(&mut app, 13.0);
-        assert_eq!(app.reads.georef_fits_live(), 1, "250 points are fitted by itself");
+        let many = |n: usize| -> GeorefRows {
+            (0..n)
+                .map(|i| (true, [i.to_string(), (i * 7 % 13).to_string(), format!("{}", 10.0 + i as f64 * 0.01), "50.0".into()]))
+                .collect()
+        };
+        let ids = |app: &RustGisApp| -> Vec<String> {
+            let asked = georef_fit_params(app).unwrap().unwrap();
+            asked["transforms"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect()
+        };
+        app.workflow.georef = many(most + 1);
+        assert!(!ids(&app).contains(&"spline".to_string()), "past the bound it is not asked");
+        assert!(ids(&app).contains(&"polynomial3".to_string()), "the others are");
+        let why = georef_chosen(&json!({"transforms": []}), "spline", &app.workflow.georef).unwrap_err();
+        assert!(why.contains("250"), "it says why: {why}");
+        app.workflow.georef = many(most);
+        assert!(ids(&app).contains(&"spline".to_string()), "up to the bound it is");
+    }
+
+    /// #6267, #6503: a transformation that needs more points than are switched on is not asked of the engine, which would refuse it
+    /// (and say so) at every pause in the typing: the comparison lists the others, and the chosen one says how many it needs.
+    #[test]
+    fn a_transformation_with_too_few_points_is_left_out_of_the_comparison() {
+        let mut app = RustGisApp::with_sample();
+        four_points(&mut app);
+        app.workflow.georef.truncate(3);
+        let asked = georef_fit_params(&app).unwrap().unwrap();
+        let ids: Vec<&str> = asked["transforms"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+        assert_eq!(ids, ["similarity", "affine", "spline"], "what three points fix");
+        let why = georef_chosen(&json!({"transforms": []}), "projective", &app.workflow.georef).unwrap_err();
+        assert!(why.contains('4'), "it says how many points it needs: {why}");
+        app.workflow.georef[0].0 = false;
+        app.workflow.georef[1].0 = false;
+        let why = georef_fit_params(&app).unwrap_err();
+        // One point on, and Affine chosen (four_points): an affine fit needs three.
+        assert_eq!(why, "Switch on 3 points to see the fit");
+        assert!(app.session.notices.iter().all(|n| !n.error), "and no failure was said");
+    }
+
+    /// #6503: Shift and scale only fits nothing, so it has nothing to say of its own, but the points are still compared (the selector
+    /// shows each transformation's error beside it, and Shift and scale is what a new table starts with).
+    #[test]
+    fn shift_and_scale_asks_the_comparison_and_says_nothing_of_itself() {
+        let mut app = RustGisApp::with_sample();
+        four_points(&mut app);
+        app.workflow.transform = "Shift and scale only".into();
+        let asked = georef_fit_params(&app).unwrap().unwrap();
+        assert_eq!(asked["compare"], true);
+        assert!(asked["transforms"].as_array().unwrap().iter().any(|t| t == "affine"));
+        assert_eq!(georef_chosen(&json!({"transforms": [{"transform": "affine"}]}), "shift", &app.workflow.georef), Err(String::new()));
+        // One point: no transformation is fixed, and Shift and scale has nothing to say of it.
+        app.workflow.georef.truncate(1);
+        assert_eq!(georef_fit_params(&app), Ok(None));
+    }
+
+    /// A comparison as the engine answers it: a row for each transformation named, `(id, rmse in pixels)`, the recommended one marked.
+    fn comparison(rows: &[(&str, f64)], recommended: &str) -> Value {
+        let row = |(id, px): &(&str, f64)| json!({"transform": id, "used": 4, "minimum": 3, "rmse": {"pixels": px, "map": px * 0.01}, "residuals": [null, null, null, null]});
+        json!({"recommended": recommended, "transforms": rows.iter().map(row).collect::<Vec<_>>()})
+    }
+
+    /// The pane's automatic fit as if the comparison `compare` had landed for the points and transformation it holds now.
+    fn held_comparison(app: &mut RustGisApp, compare: Value) {
+        let (choice, rows) = (app.workflow.transform.clone(), app.workflow.georef.clone());
+        let answer = georef_chosen(&compare, &choice_id(&choice), &rows);
+        app.workflow.georef_auto =
+            Some(GeorefAuto { inputs: GeorefFitInputs::of(app), compare: Some(compare), for_choice: choice, answer: Some(answer) });
     }
 
     /// #6267: an edit cancels the fit under way at once, not after the settle, and an edit undone within the settle is fitted again.
@@ -6892,29 +7096,386 @@ mod tests {
         let said = app.workflow.georef_auto.as_ref().and_then(|a| a.answer.clone()).and_then(Result::err).unwrap_or_default();
         assert!(said.contains("worker could not start") && said.contains("change a point"), "{said}");
         assert!(!said.contains("Retry the command"), "the pane's fit is no command to retry: {said}");
-        assert!(app.workflow.georef_auto.as_ref().is_some_and(|a| a.stopped));
+        assert!(app.workflow.georef_auto.as_ref().is_some_and(|a| a.compare.is_none() && a.answer.as_ref().is_some_and(Result::is_err)));
         let request = app.workflow.georef_auto_request;
         autofit_at(&mut app, 12.0);
         autofit_at(&mut app, 13.0);
         assert_eq!(app.workflow.georef_auto_request, request, "no fit is asked again at every frame");
     }
 
-    /// #6267: a transformation that needs more points than are switched on is not asked of the engine, which would refuse it
-    /// (and say so) at every pause in the typing.
+    /// #6503: with too few points on there is no comparison to read, but the message is still of the transformation chosen now.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_transformation_with_too_few_points_asks_for_no_fit() {
+    fn the_message_follows_the_choice_while_too_few_points_are_on() {
         let mut app = RustGisApp::with_sample();
-        app.reads_off_frame = true;
-        four_points(&mut app);
-        app.workflow.georef.truncate(3);
-        app.workflow.transform = "Projective".into();
+        app.workflow.georef = vec![(true, ["0", "0", "10.0", "50.0"].map(String::from))];
+        app.workflow.transform = "Affine".into();
+        let said = |app: &RustGisApp| app.workflow.georef_auto.as_ref().and_then(|a| a.answer.clone()).and_then(Result::err);
         autofit_at(&mut app, 10.0);
-        autofit_at(&mut app, 11.0);
-        let said = app.workflow.georef_auto.as_ref().and_then(|a| a.answer.clone());
-        assert!(said.is_some_and(|a| a.is_err_and(|why| why.contains('4'))), "it says how many points it needs");
-        assert_eq!(app.reads.georef_fits_live(), 0, "no fit was asked");
-        assert!(app.session.notices.iter().all(|n| !n.error), "and no failure was said");
+        autofit_at(&mut app, 10.5);
+        assert_eq!(said(&app).as_deref(), Some("Switch on 3 points to see the fit"));
+        app.workflow.transform = "Polynomial 3".into();
+        autofit_at(&mut app, 10.6);
+        assert_eq!(said(&app).as_deref(), Some("Switch on 10 points to see the fit"));
+        app.workflow.transform = "Affine".into();
+        autofit_at(&mut app, 10.8);
+        assert_eq!(said(&app).as_deref(), Some("Switch on 3 points to see the fit"));
+    }
+
+    /// #6503: the selector, through a real frame: a choice the points can't take is disabled and says what it needs in the list itself,
+    /// one they can take is chosen by a click.
+    #[test]
+    fn the_selector_says_what_a_disabled_choice_needs_and_takes_a_click_on_the_others() {
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        let mut h = history_dock();
+        h.get_by_label("Transformation").click();
+        h.run();
+        let entry = |h: &egui_kittest::Harness<'_, RustGisApp>, name: &str| {
+            let mut found = h.query_all_by_label_contains(name);
+            found.next().map(|n| (n.accesskit_node().label().unwrap_or_default().to_string(), n.accesskit_node().is_disabled()))
+        };
+        let (text, disabled) = entry(&h, "Polynomial 2").expect("listed");
+        assert!(disabled, "six points are needed and four are on");
+        assert!(text.ends_with("Needs 6 points switched on"), "the reason is in the list, not only on hover: {text}");
+        let (_, disabled) = entry(&h, "Similarity").expect("listed");
+        assert!(!disabled);
+        h.get_by_label_contains("Similarity").click();
+        h.run();
+        assert_eq!(h.state().workflow.transform, "Similarity");
+    }
+
+    /// #6503: an entry of the open selector says, in the widget, the error of its choice at the points and left out, and the star.
+    #[test]
+    fn an_entry_of_the_open_selector_says_its_errors_and_the_star() {
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        let mut h = history_dock();
+        let row = |id: &str, px: f64, out: f64| {
+            json!({"transform": id, "used": 4, "minimum": 3, "rmse": {"pixels": px, "map": 0.0}, "leaveOneOut": {"pixels": out, "map": 0.0},
+                   "residuals": [null, null, null, null]})
+        };
+        held_comparison(
+            h.state_mut(),
+            json!({"recommended": "affine", "transforms": [row("similarity", 7.0, 7.5), row("affine", 2.0, 2.4)]}),
+        );
+        h.get_by_label("Transformation").click();
+        h.run();
+        let label = |h: &egui_kittest::Harness<'_, RustGisApp>, name: &str| {
+            h.query_all_by_label_contains(name).next().map(|n| n.accesskit_node().label().unwrap_or_default().to_string())
+        };
+        assert_eq!(label(&h, "Affine:").as_deref(), Some("Affine: 2.00 px, 2.40 px left out ★"));
+        assert_eq!(label(&h, "Similarity:").as_deref(), Some("Similarity: 7.00 px, 7.50 px left out"));
+    }
+
+    /// #6503: a long error of the engine, written in a choice's list entry, wraps: the list keeps the width of the selector.
+    #[test]
+    fn a_long_error_in_the_selector_stays_inside_its_width() {
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        let mut h = history_dock();
+        let why = "the points can't fix a projective fit: some sit on top of each other or too many fall on a line, so the fit is refused";
+        let mut compare = comparison(&[("similarity", 7.0), ("affine", 2.0)], "affine");
+        compare["transforms"].as_array_mut().unwrap().push(json!({"transform": "projective", "error": why}));
+        held_comparison(h.state_mut(), compare);
+        h.get_by_label("Transformation").click();
+        h.run();
+        let entry = h.query_all_by_label_contains("Projective").next().expect("listed");
+        let shown = entry.accesskit_node().label().unwrap_or_default().to_string();
+        assert!(shown.contains(why), "the error is in the list entry: {shown}");
+        let width = entry.rect().width();
+        assert!(width < 320.0, "the entry is {width} wide: it widened the list");
+    }
+
+    /// #6503: a comparison lands as an answer for the points it was asked of, not for what the table says by then: Undo can bring
+    /// those points back while the settle is on.
+    #[test]
+    fn a_comparison_is_read_for_the_points_it_was_asked_of() {
+        let mut app = RustGisApp::with_sample();
+        four_points(&mut app);
+        app.workflow.transform = "Automatic".into();
+        app.workflow.georef_auto =
+            Some(GeorefAuto { inputs: GeorefFitInputs::of(&app), compare: None, for_choice: "Automatic".into(), answer: None });
+        app.workflow.georef[0].0 = false;
+        app.workflow.georef[1].0 = false;
+        georef_auto_landed(&mut app, Ok(comparison(&[("similarity", 7.0), ("affine", 2.0)], "affine")));
+        let said = app.workflow.georef_auto.as_ref().and_then(|a| a.answer.clone()).expect("landed").expect("a row");
+        assert_eq!(said["transform"], "affine", "Automatic is affine for the four points it was asked of");
+    }
+
+    /// #6503: the points' errors after an Apply stay in the dock when the automatic fit has none (a spline past the bound, or a
+    /// stopped fit), while the points and the transformation are those Apply was asked with; not for others.
+    #[test]
+    fn the_dock_keeps_an_apply_answers_errors_when_the_automatic_fit_has_none() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable as _;
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        four_points(&mut app);
+        app.workflow.transform = "Affine".into();
+        app.workflow.georef_auto = Some(GeorefAuto {
+            inputs: GeorefFitInputs::of(&app),
+            compare: None,
+            for_choice: "Affine".into(),
+            answer: Some(Err("stopped".into())),
+        });
+        app.workflow.result =
+            Some(json!({"transform": "affine", "rmse": {"pixels": 1.0}, "residuals": vec![off_by(0.3, -0.4, Value::Null); 4]}));
+        app.workflow.georef_asked = Some(GeorefFitInputs::of(&app));
+        app.workflow.georef_asked_with = "Affine".into();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 900.0)).with_max_steps(12).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                workflows(app, ui, &Tokens::light());
+                crate::table::show(app, ui);
+            },
+            app,
+        );
+        h.run();
+        assert_eq!(h.query_all_by_label("0.50").count(), 4, "the errors of the points Apply was asked with are in the table");
+        // A point edited in its cell, as a user does: what Apply said of the old points goes.
+        let cell = h.query_all_by_role_and_label(Role::TextInput, "Column").next().expect("a Column cell");
+        cell.focus();
+        cell.type_text("9");
+        h.run();
+        assert_eq!(h.query_all_by_label("0.50").count(), 0, "not once a point changed");
+    }
+
+    /// #6503: a choice's entry gives the error the star is chosen by next to the one at the points, and says when there is none to give
+    /// (an exact fit can't be left a point out); without either (the browser) only the error at the points.
+    #[test]
+    fn a_choice_gives_its_left_out_error_next_to_its_rmse() {
+        let mut app = RustGisApp::with_sample();
+        four_points(&mut app);
+        let row = |id: &str, px: f64, out: Value, note: Value| json!({"transform": id, "rmse": {"pixels": px, "map": 0.0}, "leaveOneOut": out, "leaveOneOutNote": note, "residuals": []});
+        let compare = json!({"recommended": "similarity", "transforms": [
+            row("similarity", 2.0, json!({"pixels": 2.4, "map": 0.0}), Value::Null),
+            row("affine", 1.0, Value::Null, json!("leaving a point out needs at least 4 points switched on")),
+            row("projective", 0.5, Value::Null, Value::Null),
+        ]});
+        held_comparison(&mut app, compare);
+        let notes = georef_choice_notes(&app);
+        let text = |label: &str| notes.iter().zip(GEOREF_CHOICES).find(|(_, (l, _))| *l == label).map(|(n, _)| n.0.clone()).unwrap();
+        assert_eq!(text("Similarity"), "Similarity: 2.00 px, 2.40 px left out ★");
+        assert_eq!(text("Affine"), "Affine: 1.00 px, no left-out error");
+        assert_eq!(text("Projective"), "Projective: 0.50 px");
+    }
+
+    /// #6503: the summary of a fit says its left-out error too, as the selector's star is chosen by it.
+    #[test]
+    fn the_summary_says_the_left_out_error() {
+        use egui_kittest::kittest::Queryable as _;
+        let fit = json!({"transform": "affine", "rmse": {"pixels": 1.0, "map": 0.01}, "leaveOneOut": {"pixels": 2.5, "map": 0.025}, "residuals": []});
+        let h = egui_kittest::Harness::new_ui(|ui| fit_view(ui, &fit));
+        assert!(h.query_by_label_contains("Left out: 2.50 px / 0.0250").is_some());
+    }
+
+    /// #6503: Shift and scale only has nothing to say of the points, but says there are too many rows, as the others do.
+    #[test]
+    fn shift_and_scale_says_a_table_past_the_limit() {
+        let mut app = RustGisApp::with_sample();
+        app.workflow.transform = "Shift and scale only".into();
+        app.workflow.georef = (0..1001).map(|i| (true, [i.to_string(), "1".into(), "10.0".into(), "50.0".into()])).collect();
+        assert_eq!(georef_fit_params(&app).unwrap_err(), "A fit takes at most 1000 points");
+        app.workflow.georef.truncate(1000);
+        assert!(georef_fit_params(&app).is_ok());
+    }
+
+    /// #6503: the map's lines of each point's error read what the dock does: Apply's answer when the automatic fit has none.
+    #[test]
+    fn the_map_reads_an_apply_answers_errors_as_the_dock_does() {
+        let mut app = RustGisApp::with_sample();
+        four_points(&mut app);
+        app.workflow.transform = "Affine".into();
+        app.workflow.result = Some(json!({"transform": "affine", "residuals": vec![off_by(0.3, -0.4, Value::Null); 4]}));
+        assert!(georef_residuals(&app).is_none(), "not of these points until Apply was asked of them");
+        app.workflow.georef_asked = Some(GeorefFitInputs::of(&app));
+        app.workflow.georef_asked_with = "Affine".into();
+        assert_eq!(georef_residuals(&app).map(Vec::len), Some(4));
+        app.workflow.georef[0].1[0] = "99".into();
+        assert!(georef_residuals(&app).is_none(), "not once a point changed");
+    }
+
+    /// #6503: the same through a real frame: the summary of the chosen fit gives its left-out error, and the map's residual lines of an
+    /// Apply's answer, which the dock shows, go when a point is edited in its cell.
+    #[test]
+    fn the_pane_gives_the_left_out_error_and_the_map_keeps_the_lines_of_the_points_asked() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable as _;
+        let mut h = history_dock();
+        let row = |id: &str, out: f64| {
+            json!({"transform": id, "used": 4, "minimum": 3, "rmse": {"pixels": 1.0, "map": 0.01}, "leaveOneOut": {"pixels": out, "map": 0.025},
+                   "residuals": vec![off_by(0.3, -0.4, Value::Null); 4]})
+        };
+        h.state_mut().workflow.transform = "Affine".into();
+        held_comparison(h.state_mut(), json!({"recommended": "affine", "transforms": [row("similarity", 3.5), row("affine", 2.5)]}));
+        h.run();
+        assert!(h.query_by_label_contains("Left out: 2.50 px").is_some(), "the chosen fit's left-out error is in the pane");
+        // Apply's answer, its errors in the dock and the map's lines while the automatic fit has none.
+        let app = h.state_mut();
+        app.workflow.georef_auto = Some(GeorefAuto {
+            inputs: GeorefFitInputs::of(app),
+            compare: None,
+            for_choice: "Affine".into(),
+            answer: Some(Err("stopped".into())),
+        });
+        app.workflow.result =
+            Some(json!({"transform": "affine", "rmse": {"pixels": 1.0}, "residuals": vec![off_by(0.3, -0.4, Value::Null); 4]}));
+        app.workflow.georef_asked = Some(GeorefFitInputs::of(app));
+        app.workflow.georef_asked_with = "Affine".into();
+        h.run();
+        assert_eq!(georef_marks(h.state()).iter().filter(|m| m.fitted.is_some()).count(), 4, "the map has a line for each point");
+        let cell = h.query_all_by_role_and_label(Role::TextInput, "Column").next().expect("a Column cell");
+        cell.focus();
+        cell.type_text("9");
+        h.run();
+        assert_eq!(georef_marks(h.state()).iter().filter(|m| m.fitted.is_some()).count(), 0, "not once a point changed");
+    }
+
+    /// #6503: a spline past the bound isn't fitted by the pane by itself, but Apply takes it: it stays a choice. Too few points don't.
+    #[test]
+    fn a_big_spline_stays_a_choice_of_the_selector() {
+        let most = rustgis_engine::analysis::georef::MAX_SPLINE_LEAVE_ONE_OUT;
+        let many = |n: usize| -> GeorefRows {
+            (0..n)
+                .map(|i| (true, [i.to_string(), (i * 7 % 13).to_string(), format!("{}", 10.0 + i as f64 * 0.01), "50.0".into()]))
+                .collect()
+        };
+        assert!(georef_selectable(&many(most + 1), "spline"));
+        assert!(georef_selectable(&many(most), "spline"));
+        assert!(!georef_selectable(&many(2), "spline"), "two points can't fix it");
+        assert!(georef_selectable(&many(2), "similarity") && !georef_selectable(&many(2), "affine"));
+        assert!(georef_selectable(&many(5), ""), "Automatic");
+    }
+
+    /// #6503: an Apply's answer is of the transformation it was asked with: choosing another drops it, as a change of points does.
+    #[test]
+    fn an_apply_answer_goes_when_another_transformation_is_chosen() {
+        let mut app = RustGisApp::with_sample();
+        four_points(&mut app);
+        app.workflow.result = Some(json!({"transform": "affine", "rmse": {"pixels": 1.2}, "residuals": [null, null, null, null]}));
+        georef_transform_changed_to(&mut app, "Similarity");
+        assert!(app.workflow.result.is_none(), "no RMSE of an affine fit under Similarity");
+        // A choice that changes nothing keeps it.
+        app.workflow.result = Some(json!({"transform": "similarity", "residuals": []}));
+        georef_transform_changed_to(&mut app, "Similarity");
+        assert!(app.workflow.result.is_some());
+        // Other answers (a placement, a warp) are not fits: they stay.
+        app.workflow.result = Some(json!({"layer": 3}));
+        georef_transform_changed_to(&mut app, "Affine");
+        assert!(app.workflow.result.is_some());
+    }
+
+    /// #6503: choosing another transformation reads its row of the comparison made already: nothing is asked, and the summary is
+    /// that transformation's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn choosing_another_transformation_reads_its_row_and_asks_nothing() {
+        let mut app = RustGisApp::with_sample();
+        four_points(&mut app);
+        app.workflow.transform = "Affine".into();
+        held_comparison(&mut app, comparison(&[("similarity", 7.0), ("affine", 2.0)], "affine"));
+        autofit_at(&mut app, 10.0);
+        let shown = |app: &RustGisApp| {
+            app.workflow.georef_auto.as_ref().and_then(|a| a.answer.clone()).and_then(Result::ok).map(|r| r["rmse"]["pixels"].clone())
+        };
+        assert_eq!(shown(&app), Some(json!(2.0)));
+        let request = app.workflow.georef_auto_request;
+        app.workflow.transform = "Similarity".into();
+        autofit_at(&mut app, 10.1);
+        assert_eq!(shown(&app), Some(json!(7.0)), "the similarity's own row");
+        assert_eq!(app.workflow.georef_auto_request, request, "no new fit was asked");
+        assert_eq!(app.reads.georef_fits_live(), 0);
+        // One the comparison doesn't hold (too few points for it) says what it needs, and Shift and scale says nothing.
+        app.workflow.transform = "Polynomial 3".into();
+        autofit_at(&mut app, 10.2);
+        assert_eq!(
+            app.workflow.georef_auto.as_ref().and_then(|a| a.answer.clone()),
+            Some(Err("Switch on 10 points to see the fit".to_string()))
+        );
+    }
+
+    /// #6503: the comparison is of the points: editing one drops it (the selector shows no error of the old points beside the new).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn editing_a_point_drops_the_comparison() {
+        let mut app = RustGisApp::with_sample();
+        four_points(&mut app);
+        held_comparison(&mut app, comparison(&[("similarity", 7.0), ("affine", 2.0)], "affine"));
+        autofit_at(&mut app, 10.0);
+        assert!(app.workflow.georef_auto.as_ref().is_some_and(|a| a.compare.is_some()));
+        app.workflow.georef[0].1[2] = "11.0".into();
+        autofit_at(&mut app, 10.1);
+        assert!(georef_choice_notes(&app).iter().all(|(text, _)| !text.contains(" px")), "and the selector shows none");
+    }
+
+    /// #6503: what the selector shows of each choice: the error in pixels of the ones the points can take, the recommended one starred,
+    /// and the ones they can't disabled with what they need.
+    #[test]
+    fn the_selector_shows_each_feasible_transformation_with_its_error() {
+        let mut app = RustGisApp::with_sample();
+        let texts = |app: &RustGisApp| georef_choice_notes(app);
+        assert!(texts(&app).iter().all(|(text, why)| why.is_none() && !text.contains(" px")), "no points yet: any can be chosen");
+        four_points(&mut app);
+        assert!(texts(&app).iter().all(|(_, why)| why.is_none() || why.as_deref().is_some_and(|w| w.starts_with("Needs "))));
+        app.workflow.transform = "Affine".into();
+        held_comparison(&mut app, comparison(&[("similarity", 7.0), ("affine", 2.0), ("projective", 1.5)], "affine"));
+        let notes = texts(&app);
+        let of = |name: &str| notes.iter().find(|(t, _)| t.starts_with(name)).cloned().unwrap();
+        assert!(of("Affine").0.contains("2.00 px") && of("Affine").0.ends_with('★'), "{:?}", of("Affine"));
+        assert!(of("Similarity").0.contains("7.00 px") && !of("Similarity").0.contains('★'));
+        assert!(of("Projective").1.is_none(), "four points fix it");
+        assert_eq!(of("Polynomial 2").1.as_deref(), Some("Needs 6 points switched on"));
+        assert_eq!(of("Polynomial 3").1.as_deref(), Some("Needs 10 points switched on"));
+        assert_eq!(of("Automatic"), ("Automatic".to_string(), None));
+        assert_eq!(of("Shift and scale only"), ("Shift and scale only".to_string(), None));
+        // Switching a point off changes what four fix: Projective needs four on.
+        app.workflow.georef[3].0 = false;
+        assert_eq!(of_note(&app, "Projective").as_deref(), Some("Needs 4 points switched on"));
+        // A transformation the engine couldn't fit says why.
+        app.workflow.georef[3].0 = true;
+        let mut compare = comparison(&[("affine", 2.0)], "affine");
+        compare["transforms"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"transform": "projective", "error": "the points can't fix a projective fit"}));
+        held_comparison(&mut app, compare);
+        assert_eq!(of_note(&app, "Projective").as_deref(), Some("the points can't fix a projective fit"));
+    }
+
+    fn of_note(app: &RustGisApp, name: &str) -> Option<String> {
+        georef_choice_notes(app).into_iter().find(|(t, _)| t.starts_with(name)).and_then(|(_, why)| why)
+    }
+
+    /// #6503: the pane is in three blocks, Scan, Fit and Result, in that order, each with its controls, and Compare All is gone.
+    #[test]
+    fn the_pane_is_in_scan_fit_and_result_blocks() {
+        use egui_kittest::kittest::Queryable as _;
+        let h = history_dock();
+        let y = |label: &str| h.get_by_label(label).rect().min.y;
+        let order = [
+            "Scan",
+            "Fit To Map View",
+            "Fit",
+            "Points CRS",
+            "Pick on Map",
+            "Add Row",
+            "Undo Points",
+            "Load Points…",
+            "Result",
+            "Apply Control Points",
+        ];
+        for pair in order.windows(2) {
+            assert!(y(pair[0]) <= y(pair[1]), "{} comes before {}", pair[0], pair[1]);
+        }
+        for heading in ["Fit", "Result"] {
+            assert!(y("Fit To Map View") < y(heading) && y("Add Row") <= y("Load Points…"), "{heading} is below the block before it");
+        }
+        assert!(y("Load Points…") < y("Result") && y("Result") < y("Apply Control Points"));
+        assert!(h.query_by_label("Compare All").is_none(), "its table is the selector now");
     }
 
     /// #6267: points the engine can't fit (on a line) are said under the buttons, not as a failure toast at every pause.
@@ -6949,7 +7510,7 @@ mod tests {
         georef_transform_changed_to(&mut app, "Affine");
         autofit_at(&mut app, 12.0);
         autofit_at(&mut app, 13.0);
-        assert!(app.workflow.georef_auto.as_ref().is_some_and(|a| a.stopped && a.holds(&app)), "still stopped");
+        assert!(app.workflow.georef_auto.as_ref().is_some_and(|a| a.compare.is_none() && a.holds(&app)), "still stopped");
         assert_eq!(app.workflow.georef_auto_request, request, "no new fit: no point changed");
     }
 
@@ -7132,23 +7693,6 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
     }
 
-    /// #6267: choosing a transformation after Compare All keeps its table (it is of the points), while editing a point drops it.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn compare_alls_table_survives_choosing_a_transformation_but_not_an_edit() {
-        let mut app = RustGisApp::with_sample();
-        four_points(&mut app);
-        app.workflow.section = "georeference";
-        autofit_at(&mut app, 10.0);
-        app.workflow.result = Some(json!({"transforms": [{"transform": "affine", "rmse": 1.0}]}));
-        app.workflow.transform = "Similarity".into();
-        autofit_at(&mut app, 10.1);
-        assert!(app.workflow.result.is_some(), "a table of the points stays when only the transformation changes");
-        app.workflow.georef[0].1[2] = "10.01".into();
-        autofit_at(&mut app, 10.2);
-        assert!(app.workflow.result.is_none(), "and goes when a point changes");
-    }
-
     /// #6267: the map's body is read live: on a body the points can't be placed on no fit is asked and the fit made on the Earth isn't
     /// shown, and back on the Earth the fit of the same points shows again (made if it never was).
     #[cfg(not(target_arch = "wasm32"))]
@@ -7197,9 +7741,9 @@ mod tests {
         assert_eq!(app.workflow.georef_auto_request, request + 1, "a point asks for it again");
     }
 
-    /// #6267: beside Compare All's table (of every transformation) the chosen one's fit shows; an Apply's answer is that same fit.
+    /// #6267: the chosen transformation's fit shows once; an Apply's answer is that same fit.
     #[test]
-    fn the_automatic_fit_shows_beside_compare_alls_table() {
+    fn the_automatic_fit_shows_once_beside_an_applys_answer() {
         use egui_kittest::kittest::Queryable as _;
         let mut app = RustGisApp::with_sample();
         let (a, _) = two_rasters(&mut app);
@@ -7207,7 +7751,6 @@ mod tests {
         four_points(&mut app);
         let one = json!({"pixels": [0.5, 0.5], "map": [0.1, 0.1]});
         held_fit(&mut app, json!({"transform": "affine", "rmse": [1.0, 0.1], "residuals": [one, one, one, one]}));
-        app.workflow.result = Some(json!({"transforms": [], "recommended": "affine"}));
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(vec2(500.0, 900.0)).build_ui_state(
             move |ui, app: &mut RustGisApp| {
@@ -7223,13 +7766,13 @@ mod tests {
         h.input_mut().time = Some(100.0);
         h.run();
         let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_all_by_label_contains("affine: RMSE").count();
-        assert_eq!(shown(&h), 1, "the chosen transformation's fit shows above Compare All's table");
+        assert_eq!(shown(&h), 1, "the chosen transformation's fit shows");
         h.state_mut().workflow.result = Some(json!({"transform": "affine", "residuals": [one, one, one, one]}));
         h.run();
         assert_eq!(shown(&h), 1, "an Apply's answer is that fit: shown once, by the answer, not again by the automatic fit");
     }
 
-    /// #6267: an Apply or Compare All that lands after the points were edited leaves no RMSE of the old points beside the new.
+    /// #6267: an Apply that lands after the points were edited leaves no RMSE of the old points beside the new.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn an_answer_landing_after_an_edit_is_not_shown() {
@@ -7242,8 +7785,16 @@ mod tests {
         georef_ran(&mut app, request, crate::Landed::Ran(Ok(json!({"residuals": [], "rmse": 1.0}))));
         assert!(app.workflow.result.is_none(), "an answer of the old points is dropped");
         app.workflow.georef_asked = Some(GeorefFitInputs::of(&app));
+        app.workflow.georef_asked_with = app.workflow.transform.clone();
         georef_ran(&mut app, request, crate::Landed::Ran(Ok(json!({"residuals": [], "rmse": 1.0}))));
         assert!(app.workflow.result.is_some(), "one of these points is kept");
+        // Asked with another transformation (chosen while it ran): its fit isn't of this one.
+        app.workflow.georef_asked_with = "Similarity".into();
+        georef_ran(&mut app, request, crate::Landed::Ran(Ok(json!({"residuals": [], "rmse": 1.0}))));
+        assert!(app.workflow.result.is_none(), "an Apply's answer of another transformation is dropped when it lands");
+        // Only a fit: a placement or a warp answer stays.
+        georef_ran(&mut app, request, crate::Landed::Ran(Ok(json!({"layer": 3}))));
+        assert!(app.workflow.result.is_some());
     }
 
     /// #6267: a newer fit takes the place of an older one, and an Apply asked between doesn't drop the fit that is under way.
@@ -7329,7 +7880,8 @@ mod tests {
         let dash_in_row = |h: &egui_kittest::Harness<'_, RustGisApp>| {
             h.query_all_by_label("–").filter(|d| (d.rect().center().y - row_y).abs() < 4.0).count()
         };
-        assert_eq!(dash_in_row(&h), 1, "the point whose error without it is unknown shows a dash, not a zero");
+        // One dash in the error without the point, in pixels, and one in the map's units.
+        assert_eq!(dash_in_row(&h), 2, "the point whose error without it is unknown shows a dash, not a zero");
         let h = error_dock(1100.0, &[0], h.state().workflow.georef_auto.as_ref().and_then(|a| a.answer.clone()).unwrap().unwrap());
         assert_eq!(count(&h, "+0.30") + count(&h, "0.50") + count(&h, "0.75"), 0, "a point left out has no errors");
         assert_eq!(count(&h, "5.00"), 1, "the others keep theirs");
@@ -7360,9 +7912,35 @@ mod tests {
         assert_eq!(shown(1100.0), (1, 1, 1), "all");
         assert_eq!(shown(640.0), (0, 1, 1), "without the error without the point");
         assert_eq!(shown(540.0), (0, 0, 1), "without the offsets");
-        assert_eq!(georef_error_columns(520.0), ErrorColumns { bar: true, offsets: false, without: false });
-        assert_eq!(georef_error_columns(450.0), ErrorColumns { bar: false, offsets: false, without: false });
+        assert_eq!(georef_error_columns(520.0), ErrorColumns { bar: true, offsets: false, without: false, map: false });
+        assert_eq!(georef_error_columns(450.0), ErrorColumns { bar: false, offsets: false, without: false, map: false });
         assert_eq!(shown(450.0), (0, 0, 1), "the length stays at any width");
+    }
+
+    /// #6503: the residual and the error without the point in the map's units are columns of a wide dock (not a hover), written with
+    /// three significant digits, and a narrower dock says it needs more room for them.
+    #[test]
+    fn the_errors_in_the_maps_units_are_columns_of_a_wide_dock() {
+        use egui_kittest::kittest::Queryable as _;
+        assert_eq!(georef_error_columns(MAP_FROM - 1.0), ErrorColumns { bar: true, offsets: true, without: true, map: false });
+        assert!(georef_error_columns(MAP_FROM).map);
+        assert_eq!(georef_map_units(0.139_2), "0.139");
+        assert_eq!(georef_map_units(0.0005), "0.000500");
+        assert_eq!(georef_map_units(12_345.6), "12346");
+        assert_eq!(georef_map_units(0.0), "0");
+        assert_eq!(georef_map_units(1.5e-7), "1.5e-7");
+        assert_eq!(georef_map_units(1e10), "1.0e10", "a big value is not a row of digits, in the pane's RMSE too");
+        let point = json!({"pixels": [0.3, -0.4], "map": [0.0003, -0.0004], "leaveOneOut": {"pixels": 0.75, "map": 0.00123}});
+        assert_eq!(georef_map_error(&point), Some(0.0005));
+        assert_eq!(georef_map_error(&json!({"pixels": [0.3, -0.4], "map": [null, 1.0]})), None);
+        let fit = json!({"transform": "affine", "residuals": vec![point; 4]});
+        let shown = |width: f32| {
+            let h = error_dock(width, &[], fit.clone());
+            let n = |t: &str| h.query_all_by_label(t).count();
+            (n("0.000500"), n("0.00123"), n("Residual (map)"), n("Without (map)"))
+        };
+        assert_eq!(shown(1100.0), (4, 4, 1, 1), "a wide dock has the columns");
+        assert_eq!(shown(640.0), (0, 0, 0, 0), "a narrow one doesn't");
     }
 
     /// #6381: a wide dock gives its room to the columns, and every column of data is as wide as the others.
@@ -7480,7 +8058,7 @@ mod tests {
         app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
         four_points(&mut app);
         let mut fonts = false;
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 900.0)).build_ui_state(
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 900.0)).with_max_steps(12).build_ui_state(
             move |ui, app: &mut RustGisApp| {
                 if !fonts {
                     crate::theme::install_fonts(ui.ctx(), &[], None);
@@ -7843,6 +8421,33 @@ mod tests {
         app.workflow.georef_typing = Some((0, 1));
         changed(&mut app, |rows| rows[0].1[1] = "8".into());
         assert!(app.workflow.georef_history.redo.is_empty(), "the future of the table before the typing is gone");
+    }
+
+    /// #6503: a transformation set with a change of the points' system drops an Apply's fit answer, as one chosen in the list does.
+    #[test]
+    fn a_transformation_set_with_a_change_of_system_drops_an_apply_answer() {
+        let mut app = settled_app();
+        let rows = app.workflow.georef.clone();
+        app.workflow.transform = "Similarity".into();
+        app.workflow.result = Some(json!({"transform": "similarity", "residuals": [null]}));
+        georef_crs_apply(&mut app, CrsChange { to: Crs::LonLat, follow: false, then_transform: Some("Affine".into()) }, Some(rows));
+        assert_eq!(app.workflow.transform, "Affine");
+        assert!(app.workflow.result.is_none(), "no RMSE of a similarity fit under Affine");
+    }
+
+    /// #6503: Undo and Redo that bring another transformation back drop an Apply's fit answer, as choosing one in the list does.
+    #[test]
+    fn undo_bringing_another_transformation_drops_an_apply_answer() {
+        let mut app = settled_app();
+        let rows = app.workflow.georef.clone();
+        app.workflow.transform = "Similarity".into();
+        georef_record(&mut app.workflow);
+        georef_crs_apply(&mut app, CrsChange { to: Crs::LonLat, follow: false, then_transform: Some("Affine".into()) }, Some(rows));
+        georef_record(&mut app.workflow);
+        app.workflow.result = Some(json!({"transform": "affine", "residuals": [null]}));
+        georef_step_back(&mut app, false);
+        assert_eq!(app.workflow.transform, "Similarity");
+        assert!(app.workflow.result.is_none(), "no RMSE of an affine fit under Similarity");
     }
 
     /// #6411: a transformation chosen after a load stays through Undo and through Redo of it.
@@ -8319,7 +8924,7 @@ mod tests {
         assert!(georef_residuals(&app).is_none(), "the cancelled fit's answer is not shown beside the new points");
     }
 
-    /// #6267: what an Apply or Compare All said of the points as they were isn't shown beside points changed since, and a fit
+    /// #6267: what an Apply said of the points as they were isn't shown beside points changed since, and a fit
     /// that was stopped says how to fit again.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -8328,7 +8933,7 @@ mod tests {
         app.reads_off_frame = true;
         four_points(&mut app);
         autofit_at(&mut app, 10.0);
-        app.workflow.result = Some(json!({"transforms": [], "recommended": "affine"}));
+        app.workflow.result = Some(json!({"transform": "affine", "residuals": []}));
         autofit_at(&mut app, 10.1);
         assert!(app.workflow.result.is_some(), "the points are as they were");
         app.workflow.georef[0].1[2] = "10.01".into();
@@ -8371,11 +8976,11 @@ mod tests {
         h.run();
         let labels = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_all_by_label("Residual").count();
         let with = labels(&h);
-        assert!(with >= 2, "the fit's table and the column are drawn: {with}");
+        assert!(with >= 1, "the column of the fit is drawn: {with}");
         h.state_mut().workflow.georef[0].1[2] = "10.01".into();
         h.run();
-        // The fit's own table and the points' column both: neither stays beside points they weren't made of.
-        assert_eq!(labels(&h), with - 2, "the column of the old fit is gone: {with} -> {}", labels(&h));
+        // The points' column: it doesn't stay beside points it wasn't made of.
+        assert_eq!(labels(&h), with - 1, "the column of the old fit is gone: {with} -> {}", labels(&h));
     }
 
     /// #6053: after Undo of a second Apply, the undone fit's residuals and RMSE don't stay shown.
@@ -8407,7 +9012,6 @@ mod tests {
         h.state_mut().run("edit.undo", Value::Null).unwrap();
         h.run();
         assert!(h.state().workflow.result.is_none(), "{:?}", h.state().workflow.result);
-        assert!(h.state().workflow.georef_fit.is_none());
         drop(h);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8442,7 +9046,6 @@ mod tests {
         h.state_mut().run("edit.undo", Value::Null).unwrap();
         h.run();
         assert!(h.state().workflow.result.is_none(), "{:?}", h.state().workflow.result);
-        assert!(h.state().workflow.georef_fit.is_none());
     }
 
     /// The pane's own fit is not an Apply's answer: Undo of the earlier Apply while the fit of the points is still made
@@ -9402,10 +10005,8 @@ mod tests {
         app.workflow.layer = "scan B".into();
         georef_claim(&mut app);
         assert_eq!((app.workflow.layer.as_str(), app.workflow.georef.len()), ("scan A", 1));
-        let rows = app.workflow.georef.clone();
         app.workflow.result = Some(json!({"rmse": 0.1}));
         app.workflow.error = Some("old error".into());
-        app.workflow.georef_fit = Some(("scan A".into(), GEOREF_DEFAULT.into(), rows.clone()));
         #[cfg(not(target_arch = "wasm32"))]
         let request = app.workflow.georef_request;
         let home = app.session.map().name.clone();
@@ -9414,31 +10015,27 @@ mod tests {
         assert_eq!(app.workflow.layer, "");
         assert_eq!(app.workflow.result, Some(json!({"rmse": 0.1})));
         assert_eq!(app.workflow.error.as_deref(), Some("old error"));
-        assert_eq!(app.workflow.georef_fit.as_ref().map(|(_, _, rows)| rows.len()), Some(1));
         #[cfg(not(target_arch = "wasm32"))]
         assert_eq!(app.workflow.georef_request, request, "a running fit still lands while its map is inactive");
         app.run("map.activate", json!({"name": home})).unwrap();
         georef_claim(&mut app);
         assert_eq!(app.workflow.layer, "scan A");
         assert_eq!(app.workflow.result, Some(json!({"rmse": 0.1})));
-        assert_eq!(app.workflow.georef_fit.as_ref().map(|(_, _, rows)| rows.len()), Some(1));
         // Removing the owner while scan B remains does not reassign typed points to scan B.
         app.run("layer.remove", json!({"layer": a})).unwrap();
         app.workflow.layer = "scan B".into();
         georef_claim(&mut app);
         assert_eq!(app.workflow.layer, "");
         assert_eq!(app.workflow.georef_owner, Some(key_a));
-        assert!(app.workflow.result.is_none() && app.workflow.error.is_none() && app.workflow.georef_fit.is_none());
+        assert!(app.workflow.result.is_none() && app.workflow.error.is_none());
         assert!(georef_target(&app).is_err(), "removed owner cannot target another raster");
         // A fit made from the retained points after the owner went stays on later frames.
         app.workflow.result = Some(json!({"rmse": 0.2}));
         app.workflow.error = Some("new error".into());
-        app.workflow.georef_fit = Some(("scan A".into(), GEOREF_DEFAULT.into(), rows.clone()));
         georef_claim(&mut app);
         georef_claim(&mut app);
         assert_eq!(app.workflow.result, Some(json!({"rmse": 0.2})));
         assert_eq!(app.workflow.error.as_deref(), Some("new error"));
-        assert_eq!(app.workflow.georef_fit.as_ref().map(|(_, _, rows)| rows.len()), Some(1));
         // Opening scan B or picking it in the combo still asks before dropping points.
         app.run_ui("ui.georeference", &json!({"layer": b})).unwrap();
         assert_eq!(app.workflow.georef_replace, Some(key_of(&app, b)));
@@ -9463,10 +10060,9 @@ mod tests {
         assert_eq!(app.workflow.layer, "scan A");
         app.workflow.result = Some(json!({"rmse": 0.3}));
         app.workflow.error = Some("restored error".into());
-        app.workflow.georef_fit = Some(("scan A".into(), GEOREF_DEFAULT.into(), rows));
         app.session.map_mut().remove_layers(&[a]);
         georef_claim(&mut app);
-        assert!(app.workflow.result.is_none() && app.workflow.error.is_none() && app.workflow.georef_fit.is_none());
+        assert!(app.workflow.result.is_none() && app.workflow.error.is_none());
         assert_eq!((app.workflow.georef_owner, app.workflow.layer.as_str()), (Some(key_a), ""));
         // Deleting the rows after the owner is removed drops the earlier layer's stale result too.
         app.workflow.result = Some(json!({"rmse": 0.1}));
@@ -10229,7 +10825,7 @@ mod tests {
         h.run();
         let app = h.state();
         assert_eq!((app.workflow.georef.len(), app.workflow.layer.as_str()), (0, "scan B"));
-        assert!(app.workflow.georef_replace.is_none() && app.workflow.georef_fit.is_none());
+        assert!(app.workflow.georef_replace.is_none());
         #[cfg(not(target_arch = "wasm32"))]
         assert_ne!(app.workflow.georef_request, before, "an older attempt's answer is not shown on the new layer");
     }

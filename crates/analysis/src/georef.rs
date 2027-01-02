@@ -250,12 +250,15 @@ fn assess_on(threads: Option<usize>, kind: Kind, points: &[Gcp], leave_one_out: 
     Ok(report)
 }
 
-/// Assesses every transform, and recommends the simplest whose leave-one-out error (in pixels) is
+/// Assesses the transforms listed (`kinds`), and recommends the simplest whose leave-one-out error (in pixels) is
 /// within [`RECOMMEND_TOLERANCE`] of the best. More bending always lowers the error at the
 /// points; it has to lower the error at points it wasn't fitted to. A transform the points can't
-/// fix comes back with the reason.
-pub fn compare(points: &[Gcp]) -> (Vec<(Kind, Result<Report, String>)>, Option<Kind>) {
-    let reports: Vec<(Kind, Result<Report, String>)> = Kind::ALL.iter().map(|k| (*k, assess(*k, points, true))).collect();
+/// fix comes back with the reason. Without the leave-one-out (`leave_one_out` false) there is no error at the points left out, and so
+/// nothing to recommend by.
+pub fn compare(points: &[Gcp], kinds: &[Kind], leave_one_out: bool) -> (Vec<(Kind, Result<Report, String>)>, Option<Kind>) {
+    // In the order of `Kind::ALL`, each once, whatever order or repeats the caller listed.
+    let reports: Vec<(Kind, Result<Report, String>)> =
+        Kind::ALL.iter().filter(|k| kinds.contains(k)).map(|k| (*k, assess(*k, points, leave_one_out))).collect();
     let loo = |r: &Result<Report, String>| r.as_ref().ok().and_then(|r| r.leave_one_out_rmse).map(|e| e.0);
     let best = reports.iter().filter_map(|(_, r)| loo(r)).fold(f64::INFINITY, f64::min);
     let recommended = best
@@ -264,6 +267,32 @@ pub fn compare(points: &[Gcp]) -> (Vec<(Kind, Result<Report, String>)>, Option<K
         .flatten()
         .map(|(k, _)| *k);
     (reports, recommended)
+}
+
+/// Why a transform isn't asked of the points as they are (by the points switched on and the rows in all).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// The fewest points switched on that fix the transform.
+    Points(usize),
+    /// The most rows a fit takes.
+    TooMany(usize),
+    /// The most points switched on a spline is fitted at, by itself, with its leave-one-out.
+    SplineTooMany(usize),
+}
+
+/// Whether `kind` can be asked of `on` points switched on among `total` rows, as a pane asks it by itself: the fewest it needs, the
+/// most a fit takes (switched-off rows count), and a spline only up to the size its leave-one-out is made for (n³, no Cancel inside).
+pub fn feasible(kind: Kind, on: usize, total: usize) -> Result<(), Need> {
+    if total > MAX_POINTS {
+        return Err(Need::TooMany(MAX_POINTS));
+    }
+    if on < kind.min_points() {
+        return Err(Need::Points(kind.min_points()));
+    }
+    if kind == Kind::Spline && on > MAX_SPLINE_LEAVE_ONE_OUT {
+        return Err(Need::SplineTooMany(MAX_SPLINE_LEAVE_ONE_OUT));
+    }
+    Ok(())
 }
 
 fn fit_loose(kind: Kind, points: &[Gcp]) -> Option<Fit> {
@@ -786,11 +815,60 @@ mod tests {
             p.x += 3.0 * wobble(i);
             p.y += 3.0 * wobble(i + 100);
         }
-        let (reports, best) = compare(&pts);
+        let (reports, best) = compare(&pts, &Kind::ALL, true);
         assert_eq!(best, Some(Kind::Affine));
         let rmse = |k: Kind| reports.iter().find(|(kk, _)| *kk == k).unwrap().1.as_ref().unwrap().rmse.1;
         assert!(rmse(Kind::Polynomial3) < rmse(Kind::Affine), "more bending fits the points better");
         assert!(rmse(Kind::Similarity) > 10.0 * rmse(Kind::Affine));
+    }
+
+    /// #6503: only the listed transforms are fitted and compared, in the order of `Kind::ALL`, and a repeated one counts once.
+    #[test]
+    fn compare_fits_only_the_listed_transforms() {
+        let pts = grid(|c, r| (2.0 * c + 0.3 * r, 0.1 * c - 1.7 * r));
+        let (reports, _) = compare(&pts, &[Kind::Spline, Kind::Affine, Kind::Affine], true);
+        let ids: Vec<&str> = reports.iter().map(|(k, _)| k.id()).collect();
+        assert_eq!(ids, ["affine", "spline"]);
+        assert!(compare(&pts, &[], true).0.is_empty(), "nothing listed, nothing fitted");
+    }
+
+    /// #6503: without the leave-one-out there is no error at the points left out and so nothing to recommend by.
+    #[test]
+    fn compare_without_leave_one_out_recommends_nothing() {
+        let pts = grid(|c, r| (2.0 * c + 0.3 * r, 0.1 * c - 1.7 * r));
+        let (reports, best) = compare(&pts, &Kind::ALL, false);
+        assert_eq!(best, None);
+        assert!(reports.iter().all(|(_, r)| r.as_ref().is_ok_and(|r| r.leave_one_out.is_none() && r.leave_one_out_rmse.is_none())));
+        assert!(reports.iter().all(|(_, r)| r.is_ok()), "the fits are made all the same");
+    }
+
+    /// #6503: which transforms the points can fix, by the points switched on (the fewest each needs) and by all the rows (the most a fit
+    /// takes), and a spline's own bound for a fit by itself.
+    #[test]
+    fn feasible_follows_the_points_switched_on_and_the_rows() {
+        let ok = |k: Kind, on: usize, total: usize| feasible(k, on, total) == Ok(());
+        for (kind, least) in [
+            (Kind::Similarity, 2),
+            (Kind::Affine, 3),
+            (Kind::Projective, 4),
+            (Kind::Polynomial2, 6),
+            (Kind::Polynomial3, 10),
+            (Kind::Spline, 3),
+        ] {
+            assert!(!ok(kind, least - 1, 20), "{kind:?} with {} points", least - 1);
+            assert!(ok(kind, least, 20), "{kind:?} with {least} points");
+        }
+        // Switched-off rows count for the cap and not for the least.
+        assert_eq!(feasible(Kind::Affine, 2, 40), Err(Need::Points(3)));
+        assert!(ok(Kind::Affine, 3, MAX_POINTS) && !ok(Kind::Affine, 3, MAX_POINTS + 1));
+        assert_eq!(feasible(Kind::Affine, 3, MAX_POINTS + 1), Err(Need::TooMany(MAX_POINTS)));
+        // A spline past the size its leave-one-out is made for isn't taken by itself.
+        assert!(ok(Kind::Spline, MAX_SPLINE_LEAVE_ONE_OUT, MAX_SPLINE_LEAVE_ONE_OUT));
+        assert_eq!(
+            feasible(Kind::Spline, MAX_SPLINE_LEAVE_ONE_OUT + 1, MAX_SPLINE_LEAVE_ONE_OUT + 1),
+            Err(Need::SplineTooMany(MAX_SPLINE_LEAVE_ONE_OUT))
+        );
+        assert!(ok(Kind::Polynomial3, MAX_SPLINE_LEAVE_ONE_OUT + 1, MAX_SPLINE_LEAVE_ONE_OUT + 1), "only the spline has the bound");
     }
 
     #[test]
@@ -845,7 +923,7 @@ mod tests {
         let r = assess(Kind::Affine, &pts, true).unwrap();
         assert!(r.leave_one_out_rmse.is_none(), "{:?}", r.leave_one_out_rmse);
         assert!(r.leave_one_out_note.as_deref().is_some_and(|n| n.contains("point 5")), "{:?}", r.leave_one_out_note);
-        let (reports, best) = compare(&pts);
+        let (reports, best) = compare(&pts, &Kind::ALL, true);
         assert_ne!(best, Some(Kind::Affine));
         assert!(reports.iter().any(|(k, r)| *k == Kind::Polynomial3 && r.is_err()), "a transform the points can't fix is reported");
     }

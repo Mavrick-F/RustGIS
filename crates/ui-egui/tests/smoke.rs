@@ -1393,8 +1393,8 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.state_mut().workflow.georef = rows("0 0 10 50\n2 0 10.02 50\n0 2 10 49.98\n2 2 10.02 49.98\n");
     h.state_mut().workflow.transform = "Affine".into();
     fit_shown(&mut h, "affine");
-    // The fit's own table is headed Residual too: the column is the second.
-    assert_eq!(residual_labels(&h), before + 2, "the table has the residuals' column: {:?}", h.state().workflow.result);
+    // The pane holds no table of its own errors: the dock's column is the only one.
+    assert_eq!(residual_labels(&h), before + 1, "the table has the residuals' column: {:?}", h.state().workflow.result);
     // Another pane in view ends the pick, so map clicks are the map's again.
     h.get_by_label("Pick on Map").click();
     h.step();
@@ -1424,54 +1424,11 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     assert_eq!(raster(&mut h).preview_ok("test fixture").cloned().unwrap().transform, placed.transform);
 }
 
-/// #4714: Compare All says why a transformation's "Left out" cell is empty, as a single fit does.
-#[test]
-fn compare_all_says_why_a_left_out_cell_is_empty() {
-    let mut h = harness();
-    search_layer_command(&mut h, "raster.georeference");
-    let note = "the leave-one-out error is left out above 250 points";
-    let rmse = json!({"pixels": 0.1, "map": 0.001});
-    h.state_mut().workflow.result = Some(json!({
-        "recommended": "affine",
-        "transforms": [
-            {"transform": "affine", "rmse": rmse, "leaveOneOut": null, "leaveOneOutNote": note},
-            {"transform": "spline", "rmse": rmse, "leaveOneOut": null, "leaveOneOutNote": note},
-        ],
-    }));
-    h.step();
-    h.step();
-    assert_eq!(h.query_all_by_label(note).count(), 1, "the reason is said once under the table");
-}
-
-/// #4714: a transformation that can't be fitted says why inside the pane, not in a table wider than it.
-#[test]
-fn compare_all_keeps_a_long_error_inside_the_pane() {
-    let mut h = harness();
-    search_layer_command(&mut h, "raster.georeference");
-    let error = "a polynomial3 fit needs at least 10 points switched on, and fewer are given here";
-    h.state_mut().workflow.result = Some(json!({
-        "recommended": "affine",
-        "transforms": [
-            {"transform": "affine", "rmse": {"pixels": 0.0337, "map": 0.000354}, "leaveOneOut": {"pixels": 0.129, "map": 0.00141}},
-            {"transform": "projective", "rmse": {"pixels": 1.1e-11, "map": 1.2e-13}, "leaveOneOut": null},
-            {"transform": "polynomial3", "error": error},
-        ],
-    }));
-    h.step();
-    h.step();
-    // The pane's own text wraps at its width: the error stays within it, a few points aside.
-    let pane_right = h.get_by_label_contains("Stretch it over the map view").rect().right();
-    let said = h.query_all_by_label_contains(error).next().expect("the error is said");
-    // The table is no wider than the pane either: its last column is in view.
-    let left_out = h.get_by_label("Left out").rect().right();
-    assert!(left_out <= pane_right + 12.0, "the table runs past the pane: {left_out} > {pane_right}");
-    assert!(said.rect().right() <= pane_right + 12.0, "the error runs past the pane: {} > {pane_right}", said.rect().right());
-}
-
 /// #4714: the Georeference pane sends the chosen transformation, and fits the points by itself (#6267).
 #[test]
 fn georeference_pane_sends_the_chosen_transform_and_fits_the_points() {
-    let mut h = harness();
+    // Taller than the usual window: with ten points the blocks put Apply Control Points below the fold, where a click isn't made.
+    let mut h = harness_with_size(egui::vec2(1400.0, 1100.0));
     let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
     let grid_id =
         h.state_mut().run("layer.addDataBytes", json!({"fileName":"grid.asc", "data":grid})).unwrap()["layer"].as_u64().unwrap() as u32;
@@ -1511,9 +1468,6 @@ fn georeference_pane_sends_the_chosen_transform_and_fits_the_points() {
     fit_shown(&mut h, "affine");
     // The table is drawn: its header line, and each point's row.
     assert!(h.query_by_label_contains("RMSE").is_some());
-    click(&mut h, "Affine", "Compare All");
-    assert!(h.state().workflow.result.as_ref().unwrap()["transforms"].is_array());
-    assert!(h.query_by_label_contains("★").is_some(), "the recommended transformation is marked");
     // Shift and scale fits nothing, so there is no fit to see.
     h.state_mut().workflow.transform = "Shift and scale only".into();
     h.step();
@@ -1528,7 +1482,7 @@ fn georeference_pane_sends_the_chosen_transform_and_fits_the_points() {
         h.step();
     }
     assert!(h.query_by_label("Point 1: Lat isn't a number").is_some(), "the cell that isn't a number is said");
-    click(&mut h, "Affine", "Compare All");
+    click(&mut h, "Affine", "Apply Control Points");
     let error = h.state().workflow.error.clone().unwrap_or_default();
     assert!(error.contains("Point 1") && error.contains("Lat"), "{error}");
     assert!(h.state().workflow.result.is_none(), "a refused attempt doesn't keep the answer before it under its error");
@@ -1629,7 +1583,7 @@ fn georeference_points_are_given_in_the_maps_system() {
     h.step();
     assert_eq!(h.state().workflow.georef.len(), 2);
     assert!(h.state().workflow.error.is_none(), "{:?}", h.state().workflow.error);
-    // Three points in metres: Compare All and the pane's own fit note the points' system, and Apply puts the raster there, in
+    // Three points in metres: the pane's own fit notes the points' system, and Apply puts the raster there, in
     // the system they were given in.
     h.get_by_label("Pick on Map").click();
     h.step();
@@ -1637,14 +1591,16 @@ fn georeference_points_are_given_in_the_maps_system() {
     h.step();
     // The pane's own fit comes first, as it moves the buttons.
     fit_shown(&mut h, "affine");
-    h.get_by_label("Compare All").click();
-    h.step();
-    h.step();
-    assert!(h.state().workflow.result.as_ref().unwrap()["transforms"].is_array());
-    assert!(h.query_by_role_and_label(Role::Label, "Residuals in map units are in EPSG:3857").is_some());
+    // The dock's table says where the map's units are: this window's dock is too narrow for their two columns (the wide dock's
+    // columns have their own test), so it says they need a wider table, in the points' system, and draws none.
+    let said = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+        h.query_by_role_and_label(Role::Label, "Residuals in the map's units, in EPSG:3857, need a wider table").is_some()
+            && h.query_all_by_label("Residual (map)").count() == 0
+    };
+    assert!(said(&h));
     h.state_mut().workflow.result = None;
     fit_shown(&mut h, "affine");
-    assert!(h.query_by_role_and_label(Role::Label, "Residuals in map units are in EPSG:3857").is_some());
+    assert!(said(&h));
     h.get_by_label("Apply Control Points").click();
     h.step();
     h.step();

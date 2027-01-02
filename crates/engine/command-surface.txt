@@ -528,7 +528,7 @@ raster.elevationFromTiles bbox? zoom? tiles? encoding? maxZoom? attribution? crs
 raster.enhance layer? brightness? contrast? gamma?
 raster.function layer function units? method? computeEdges? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
 raster.functionChain layer steps name? ran?
-raster.gcpFit points transform? compare? leaveOneOut?
+raster.gcpFit points transform? compare? transforms? residuals? leaveOneOut?
 raster.gcpRead text format? offset? limit?
 raster.gcpWrite points crs format transform? target? offset? limit?
 raster.georefPixel layer lon lat

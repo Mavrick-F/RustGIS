@@ -81,7 +81,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().read_ahead("Control Point Fit", true, |s, p, _| gcp_fit_ahead(s, p).map(Into::into))
             // The Assistant and MCP ask for a fit on a thread too, as the pane does: it reads no layer and asks for nothing (#4735).
             .scoped_read(crate::ScopedRead::Native).params(
-            r#"{"points": [[column, row, x, y, on?], …] (column and row in the file's pixels; on: 1/0 or true/false, default on), "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (default: similarity under 3 points, else affine), "compare"?: bool (fit every transform and recommend one; transform and leaveOneOut are then ignored), "leaveOneOut"?: bool (default true)}"#,
+            r#"{"points": [[column, row, x, y, on?], …] (column and row in the file's pixels; on: 1/0 or true/false, default on), "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (default: similarity under 3 points, else affine), "compare"?: bool (fit the transforms listed in transforms, every one without it, and recommend one by their leave-one-out error; transform is then ignored), "transforms"?: with compare, a list of the ones to fit, each of similarity|affine|projective|polynomial2|polynomial3|spline (not empty; a transform the points can't fix (too few, or on top of each other) answers with its error, and the request is refused only if none listed can be fitted), "residuals"?: with compare, bool (each row then carries each point's residuals and left-out error as a single fit does; the answer grows with the points, about 850 KB at 1000 points against 1.4 KB without, default false), "leaveOneOut"?: bool (default true; with compare, false answers the errors alone and recommends nothing)}"#,
         ),
         // Where a place on a fitted scan lies in its file: a reading of the layer's kept fit, no project change.
         C::new("raster.georefPixel", "Georeference Pixel", "Imagery › Alignment", georef_pixel).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
@@ -2397,17 +2397,17 @@ fn errors(r: &georef::Report) -> Value {
 
 /// Fits a transform to control points and reports how well it holds: each point's residual in
 /// pixels and map units, the RMSE and QGIS's mean error, and each point's error when left out.
-/// The work grows with the points (a spline fit is cubic, Compare All makes seven fits), so the
+/// The work grows with the points (a spline fit is cubic, a comparison makes up to six fits), so the
 /// desktop app makes it ahead on a thread with Cancel ([`gcp_fit_ahead`]) and what is done here is
 /// taking its answer; where nothing was made ahead (the browser, a script) it is made here, bounded
 /// by the 1000 points a fit takes (the spline's leave-one-out only up to 250). Cancel is looked at
 /// where the work grows, the leave-one-out refits (`parallel::try_map_on`, a look at each point);
 /// one fit has no look inside it, and what bounds it is those 1000 points.
 fn gcp_fit(s: &mut Session, p: &Value) -> CmdResult {
-    let (pts, kind, leave_one_out) = fit_request(p)?;
+    let (pts, ask, leave_one_out) = fit_request(p)?;
     match super::reads::take::<CmdResult>(s, &fit_key(p)) {
         Some(done) => done,
-        None => fit_answer(&pts, kind, leave_one_out),
+        None => fit_answer(&pts, &ask, leave_one_out),
     }
 }
 
@@ -2416,22 +2416,50 @@ fn fit_key(p: &Value) -> String {
     format!("raster.gcpFit {p}")
 }
 
-/// The points and the transform `p` asks for (none to compare them all), checked: a request that is
-/// wrong is refused here, as it starts and as the command runs.
-fn fit_request(p: &Value) -> Result<(Vec<Gcp>, Option<Kind>, bool), String> {
+/// What `raster.gcpFit` is asked for: one transform's fit, or a comparison of the transforms listed (all of them when none are).
+enum Ask {
+    One(Kind),
+    Compare { kinds: Vec<Kind>, residuals: bool },
+}
+
+const TRANSFORMS_LIST: &str = "transforms is a list of transforms: similarity, affine, projective, polynomial2, polynomial3 or spline";
+
+/// The transforms a comparison is asked of: `transforms` as a list of ids, or every one without it. A list that is empty or has what
+/// isn't a transform is refused, not read as "all".
+fn compare_kinds(p: &Value) -> Result<Vec<Kind>, String> {
+    let Some(list) = p.get("transforms").filter(|v| !v.is_null()) else { return Ok(Kind::ALL.to_vec()) };
+    let ids = list.as_array().filter(|a| !a.is_empty()).ok_or(TRANSFORMS_LIST)?;
+    ids.iter()
+        .map(|v| match v.as_str() {
+            Some(t) => Kind::parse(t).ok_or_else(|| format!("transforms: unknown transform '{t}'")),
+            None => Err(TRANSFORMS_LIST.into()),
+        })
+        .collect()
+}
+
+/// The points and what `p` asks of them, checked: a request that is wrong is refused here, as it starts and as the command runs.
+/// The leave-one-out is read here too, as the request starts: a value that can't be read is said by the command, not by a thread.
+fn fit_request(p: &Value) -> Result<(Vec<Gcp>, Ask, bool), String> {
     let pts = gcps(p)?;
-    if b(p, "compare").unwrap_or(false) {
-        return Ok((pts, None, true));
-    }
-    // Read here, as the request starts, for a single fit (Compare All ignores it): a value that can't be read
-    // is said by the command, not by a thread.
     let leave_one_out = b(p, "leaveOneOut").unwrap_or(true);
+    let compare = b(p, "compare").unwrap_or(false);
+    if !compare {
+        // Said, not dropped: a single fit has no list of transformations and no rows of residuals (`residuals: false` asks for none).
+        let asked = |k: &str| p.get(k).is_some_and(|v| !v.is_null()) && !(k == "residuals" && b(p, k) == Some(false));
+        if let Some(key) = ["transforms", "residuals"].into_iter().find(|k| asked(k)) {
+            return Err(format!("{key} goes with compare: true"));
+        }
+    }
+    if compare {
+        let kinds = compare_kinds(p)?;
+        return Ok((pts, Ask::Compare { kinds, residuals: b(p, "residuals").unwrap_or(false) }, leave_one_out));
+    }
     let kind = match ps(p, "transform") {
         Some(t) => Kind::parse(t).ok_or_else(|| format!("unknown transform '{t}'"))?,
         None if pts.iter().filter(|g| g.on).count() < 3 => Kind::Similarity,
         None => Kind::Affine,
     };
-    Ok((pts, Some(kind), leave_one_out))
+    Ok((pts, Ask::One(kind), leave_one_out))
 }
 
 /// `raster.gcpFit` made ahead on a thread of its own, with Cancel, for the command to take as it
@@ -2440,8 +2468,8 @@ fn fit_request(p: &Value) -> Result<(Vec<Gcp>, Option<Kind>, bool), String> {
 pub(super) fn gcp_fit_ahead(_: &mut Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let (pts, kind, leave_one_out) = fit_request(p)?;
-        Ok(Some(super::reads::ahead("Control Point Fit", fit_key(p), move || fit_answer(&pts, kind, leave_one_out))))
+        let (pts, ask, leave_one_out) = fit_request(p)?;
+        Ok(Some(super::reads::ahead("Control Point Fit", fit_key(p), move || fit_answer(&pts, &ask, leave_one_out))))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -2450,15 +2478,14 @@ pub(super) fn gcp_fit_ahead(_: &mut Session, p: &Value) -> Result<Option<super::
     }
 }
 
-/// The fit of `pts` under `kind`, or of every transform when `kind` is none.
-fn fit_answer(pts: &[Gcp], kind: Option<Kind>, leave_one_out: bool) -> CmdResult {
+/// The fit of `pts` under one transform, or the comparison of those asked.
+fn fit_answer(pts: &[Gcp], ask: &Ask, leave_one_out: bool) -> CmdResult {
     #[cfg(test)]
     made::note();
-    let Some(kind) = kind else {
-        return compare_answer(pts);
-    };
-    let r = georef::assess(kind, pts, leave_one_out)?;
-    fit_report(&r)
+    match ask {
+        Ask::One(kind) => fit_report(&georef::assess(*kind, pts, leave_one_out)?),
+        Ask::Compare { kinds, residuals } => compare_answer(pts, kinds, *residuals, leave_one_out),
+    }
 }
 
 /// The fit a scan layer keeps ([`rustgis_map::RasterLayer::georef`]) made again, to place its file's pixels on the map and
@@ -2744,18 +2771,21 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     Ok(out)
 }
 
-fn compare_answer(pts: &[Gcp]) -> CmdResult {
-    let (reports, best) = georef::compare(pts);
+fn compare_answer(pts: &[Gcp], kinds: &[Kind], residuals: bool, leave_one_out: bool) -> CmdResult {
+    let (reports, best) = georef::compare(pts, kinds, leave_one_out);
     if reports.iter().all(|(_, r)| r.is_err()) {
-        return Err("the points can't fix any transform: give at least two, not on top of each other".into());
+        // The reason of each one asked: a list of one that is short of points isn't "on top of each other".
+        let why: Vec<String> = reports.iter().filter_map(|(k, r)| r.as_ref().err().map(|e| format!("{}: {e}", k.id()))).collect();
+        return Err(format!("the points can't fix any transform asked ({})", why.join("; ")));
     }
-    let transforms: Vec<Value> = reports
+    let transforms = reports
         .iter()
         .map(|(k, r)| match r {
-            Ok(r) => errors(r),
-            Err(e) => json!({"transform": k.id(), "error": e}),
+            Ok(r) if residuals => fit_report(r),
+            Ok(r) => Ok(errors(r)),
+            Err(e) => Ok(json!({"transform": k.id(), "error": e})),
         })
-        .collect();
+        .collect::<Result<Vec<Value>, String>>()?;
     Ok(json!({"recommended": best.map(Kind::id), "transforms": transforms}))
 }
 

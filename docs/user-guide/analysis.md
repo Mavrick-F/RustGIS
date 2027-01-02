@@ -3282,27 +3282,37 @@ commands described here aren't on the tab or part of the extension, and run whet
   system, with an automatic cell size and bilinear resampling (nearest for a palette image): a fit made with other
   output options loses them. If its file is missing on open the layer opens with a notice and no pixels; Repair
   Data Source relinks it, keeping the fit.
-  The pane fits the points by itself with the chosen transformation, once they, the transformation, the points' system and the scan have
-  stayed as they are for a moment (so typing a cell makes one fit), and shows the RMSE and each point's residual and
-  leave-one-out error (the browser leaves the leave-one-out error to **Compare All**); in the table each point of the fit has its offset
+  The section is in three blocks: **Scan** (the layer, Fit To Map View, Move Scan and its turn), **Fit** (the points' system,
+  Pick on Map, the points' buttons, the transformation and what the fit says) and **Result** (Apply Control Points and Generate
+  Result). The pane compares the transformations the points can take by itself, once the points, their system and the scan have
+  stayed as they are for a moment (so typing a cell makes one comparison): the transformation list shows each one's RMSE in
+  pixels and its leave-one-out error ("no left-out error" where a fit can't be checked, as an exact one, and only the RMSE in the
+  browser), the recommended one starred (the one whose leave-one-out error is close to the best; Automatic picks a similarity under
+  three points and an affine otherwise, not the starred one), and a transformation the points can't take yet is disabled and says how
+  many points switched on it needs (a similarity 2, affine 3, projective 4, second-order polynomial 6, third-order polynomial 10,
+  thin plate spline 3). Choosing another transformation asks for nothing: its row of the comparison is shown. The chosen
+  transformation's RMSE and leave-one-out error, and each point's residual and leave-one-out error are shown (the browser leaves the leave-one-out error out,
+  so it recommends none and its table has no left-out errors); in the table each point of the fit has its offset
   in the file's pixels along the columns and rows (*dX*, *dY*), the length of it (*Residual*, with a bar as long as the
   furthest point's) and the error of the fit made without it (*Without*); the furthest point is in the warning colour,
-  and a dash is a point the fit can't place (or whose error without it isn't known). As the dock narrows *Without* goes first,
-  then *dX* and *dY*, then the bar. A click on a row selects its row, as a click on its mark does, and a click on a mark
-  brings its row into view in the table. The pane asks for no fit while fewer points are switched on than the transformation needs, a cell isn't a number yet or
-  there are more than 1000 points, and says why. A spline of more than 250 points isn't fitted by
-  itself: use **Compare All** or Apply. A fit stopped with Cancel waits for a point, the layer or the points' system to change
-  (not for another transformation) and says so. **Compare All** shows the RMSE and leave-one-out
-  error of every transformation, the recommended one starred, with why one can't be fitted under the
-  table. A warp, the pane's fit and Compare All run on a thread of their own with progress and Cancel, and so does
-  a shift and scale; a warp with `path` writes its file beside the place it is for and puts it there as the layer
-  lands, so a Cancel leaves what was there. The browser, the Assistant, MCP, scripts and tasks run them where the
+  and a dash is a point the fit can't place (or whose error without it isn't known). The same errors in the map's units, in the
+  points' system, are two more columns, *Residual (map)* and *Without (map)*,
+  when the dock is at least 810 points wide (below that a note under the table says they need a wider one). As the dock narrows those two
+  go first, then *Without*, then *dX* and *dY*, then the bar. A click on a row selects its row, as a click on its mark does, and a click on a mark
+  brings its row into view in the table. The pane asks for nothing while fewer than two points are switched on, a cell isn't a
+  number yet or there are more than 1000 rows, and says why. A spline of more than 250 points isn't compared by
+  itself: use Apply. Shift and scale only, the choice a new table starts with, fits nothing of its own, but the points are compared
+  all the same. A fit stopped with Cancel waits for a point, the layer or the points' system to change
+  (not for another transformation) and says so. A warp and the pane's comparison run on a thread of their own with progress and
+  Cancel, and so does a shift and scale; a warp with `path` writes its file beside the place it is for and puts it there as the
+  layer lands, so a Cancel leaves what was there. The browser, the Assistant, MCP, scripts and tasks run them where the
   command runs.
 - **Control Point Fit** (`raster.gcpFit`) fits a similarity, affine, projective, second- or
   third-order polynomial, or thin plate spline transform to control points and reports how well
   it holds: each point's residual in pixels and map units, the RMSE, and each point's error when
-  it is left out of the fit. With `compare` it fits them all and recommends the simplest whose
-  leave-one-out error is close to the best.
+  it is left out of the fit. With `compare` it fits them all, or only the ones in `transforms`, and recommends the simplest whose
+  leave-one-out error is close to the best (with `leaveOneOut` false there is none to recommend by); `residuals` adds each
+  point's residuals to each row.
 - **Load Points…** and **Save Points…** in the Georeference section read and write the control points
   table as a QGIS `.points` file, an IIIF Georeference Annotation (`.json`) or a CSV/TXT file, in
   the desktop app, the browser and on a phone (see Control point files in [Rasters](data-formats.md#rasters)).
