@@ -39,3 +39,19 @@ pub fn scaled_tiff(dir: &std::path::Path, name: &str, values: [f32; 4]) -> std::
     .unwrap();
     path
 }
+
+/// A folder of its own for one #3882 test's files, removed when it goes, whether the test passed.
+pub struct ScaledDir(pub std::path::PathBuf);
+
+impl Drop for ScaledDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn scaled_dir(name: &str) -> ScaledDir {
+    let d = std::env::temp_dir().join(format!("rustgis-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    ScaledDir(d)
+}

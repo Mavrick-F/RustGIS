@@ -1,8 +1,9 @@
 //! A layout export past the page's pixel limit says the dpi it is drawn at (#3463).
 
-use super::temp_dir::Dir;
-use super::*;
+use crate::common::{temp_dir::Dir, world};
 use rustgis_data::loss::LossCode;
+use rustgis_engine::Session;
+use serde_json::json;
 
 /// The world with a blank layout "Strip", 5000 mm by 20 mm: at 150 dpi it would be 29,528 pixels
 /// wide, past the 12,000 a side a page holds, but only 12,000 by 118 pixels once drawn.
@@ -70,12 +71,12 @@ fn a_layout_export_inside_the_pixel_limit_says_nothing() {
 fn the_assistants_picture_of_a_layout_says_it_for_the_whole_page_only() {
     let mut s = strip();
     let mark = s.notice_mark();
-    crate::cmd::layout::layout_png(&mut s, 0, 150.0, None).unwrap();
+    rustgis_engine::cmd::layout::layout_png(&mut s, 0, 150.0, None).unwrap();
     let said = s.notices_since(mark).iter().filter(|n| n.text.contains("dpi asked")).count();
     assert_eq!(said, 1);
     // A region has a budget of its own.
     let mark = s.notice_mark();
-    crate::cmd::layout::layout_png(&mut s, 0, 150.0, Some([0.0, 0.0, 100.0, 20.0])).unwrap();
+    rustgis_engine::cmd::layout::layout_png(&mut s, 0, 150.0, Some([0.0, 0.0, 100.0, 20.0])).unwrap();
     assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("dpi asked")));
 }
 
@@ -96,7 +97,7 @@ fn a_hostile_dpi_says_it_at_most_once() {
 #[test]
 fn a_browsers_layout_download_says_it() {
     let mut s = strip();
-    s.queue_gp_files = true;
+    s.offer_files(Some(rustgis_engine::cmd::exports::NO_DOWNLOAD_LIMIT));
     for (dpi, said) in [(150.0, 1), (60.0, 0)] {
         for name in ["page.png", "page.pdf", "page.svg"] {
             let mark = s.notice_mark();

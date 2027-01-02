@@ -17291,3 +17291,7 @@ fn a_place_past_180_degrees_on_a_fitted_scan_is_taken_back_from_either_longitude
     assert!(e.contains("outside the image"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+mod editing_conditions;
+mod label_guides;
+mod layer_symbol_documents;

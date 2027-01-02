@@ -1,9 +1,9 @@
 //! Vector symbology commands, style interchange, and styling layers read in place.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::common::gif_base64;
 use crate::common::layer_fixtures::{grid_fgb, no_fill_layer, view_of, with_raster};
 use crate::common::numbered_points;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::common::picture_fixture::gif_base64;
 use crate::common::raster_fixture::dem_b64;
 use crate::common::temp_dir::Dir;
 use crate::common::{four_layer_world, new_session, world};

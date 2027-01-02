@@ -138,3 +138,35 @@ pub fn case_folded_fixture(dir: &std::path::Path, keep_upper: rustgis_data::Fiel
     layer.source = Some(rustgis_map::source::SourceLayer::from_path(old.display().to_string(), None, handle));
     (session, id, data)
 }
+
+/// The drawing order of all the active map's layers, top first: map layers by name, tile layers
+/// as `~name`.
+pub fn stack_names(s: &Session) -> Vec<String> {
+    let m = s.map();
+    m.stack()
+        .into_iter()
+        .map(|d| match d {
+            rustgis_map::Drawn::Layer(i) => m.layers[i].name.clone(),
+            rustgis_map::Drawn::Tile(i) => format!("~{}", m.tiles[i].name),
+        })
+        .collect()
+}
+
+/// A Shapefile of `n` points along the equator, numbered.
+pub fn line_of_points_shp(name: &str, n: usize) -> std::path::PathBuf {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("i", FieldType::Integer)]);
+    for i in 0..n {
+        ds.push(Some(Geometry::Point(Coord::new(-179.0 + 358.0 * i as f64 / n.max(2) as f64, 0.0))), vec![V::Int(i as i64)]);
+    }
+    let p = std::env::temp_dir().join(format!("rustgis-engine-{}-{name}.shp", std::process::id()));
+    rustgis_data::io::write_path(&ds, &p).unwrap();
+    p
+}
+
+/// Removes a Shapefile written by [`line_of_points_shp`] with its sidecar files.
+pub fn remove_shp(p: &std::path::Path) {
+    for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+        let _ = std::fs::remove_file(p.with_extension(ext));
+    }
+}

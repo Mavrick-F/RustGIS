@@ -93,3 +93,7 @@ mod layout_text_markup;
 mod layout_text_outline;
 mod layout_title;
 mod layout_typed_values;
+
+mod layout_anchor;
+mod layout_page_scale;
+mod layout_pictures;

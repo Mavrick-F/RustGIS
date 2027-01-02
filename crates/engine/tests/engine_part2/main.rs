@@ -15747,3 +15747,6 @@ fn mosaics_keep_agreed_rgb_interpretations_and_report_differences() {
         }
     }
 }
+
+mod esri_packages;
+mod geopackage_sources;

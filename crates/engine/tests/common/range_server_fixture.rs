@@ -369,3 +369,87 @@ pub fn serve_stac_items(ids: &[&str]) -> (String, std::sync::Arc<std::sync::Mute
     }
     serve_files(files)
 }
+
+/// Serves each file by its path (others are 404, or 403 as S3 answers when a file `/!403` is
+/// listed) with byte ranges (`bytes=a-b`, `bytes=-n`) answered 206, keeping each request's path
+/// and range (empty for a whole file).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn serve_ranged_files(files: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    serve_ranged_files_with(files, std::sync::Arc::new(|_: &str| {}))
+}
+
+/// [`serve_ranged_files`], `before` called with each request's path before it is answered (on
+/// the request's own thread), so a test can hold one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn serve_ranged_files_with(
+    files: Vec<(String, Vec<u8>)>,
+    before: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let files = std::sync::Arc::new(files);
+    std::thread::Builder::new()
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let (files, log, before) = (files.clone(), log.clone(), before.clone());
+                std::thread::Builder::new()
+                    .spawn(move || {
+                        // The request's whole head (to its blank line, at most 16 KB), however it arrives.
+                        let (mut head, mut buf) = (Vec::new(), [0u8; 4096]);
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 << 10 {
+                            match s.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => head.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&head).to_string();
+                        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                        let range =
+                            req.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(|r| r.trim().to_string()));
+                        log.lock().unwrap().push((path.clone(), range.clone().unwrap_or_default()));
+                        before(&path);
+                        // A path not listed is looked for without its query (`/v1/search?…`).
+                        let bare = path.split('?').next().unwrap_or_default();
+                        let found = files.iter().find(|(p, _)| *p == path).or_else(|| files.iter().find(|(p, _)| p == bare));
+                        let Some((_, body)) = found else {
+                            let missing = if files.iter().any(|(p, _)| p == "/!403") { "403 Forbidden" } else { "404 Not Found" };
+                            let _ = write!(s, "HTTP/1.1 {missing}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            return;
+                        };
+                        let (status, part) = match range.as_deref().and_then(|r| r.split_once('-')) {
+                            Some(("", n)) => ("206 Partial Content", &body[body.len() - n.parse::<usize>().unwrap().min(body.len())..]),
+                            Some((a, _)) if a.parse::<usize>().unwrap() >= body.len() => ("416 Range Not Satisfiable", &body[..0]),
+                            Some((a, b)) => (
+                                "206 Partial Content",
+                                &body[a.parse::<usize>().unwrap()..=b.parse::<usize>().unwrap().min(body.len() - 1)],
+                            ),
+                            None => ("200 OK", &body[..]),
+                        };
+                        let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", part.len());
+                        let _ = s.write_all(part);
+                    })
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    (base, asked)
+}
+
+/// `stac.addCube`'s parameters for a cube of two tiles and two dates, its files at `files`, their names
+/// ending in `ext`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn small_stac_cube(files: &str, ext: &str) -> serde_json::Value {
+    let item = |tile: &str, date: &str| {
+        serde_json::json!({"type": "Feature", "id": format!("{tile}{date}"), "collection": "cube", "bbox": [10, 45, 11, 46], "geometry": null,
+            "properties": {"datetime": format!("{date}T00:00:00Z"), "bdc:tiles": [tile]},
+            "assets": {"NDVI": {"href": format!("{files}/{tile}-{date}{ext}")}}})
+    };
+    let found = serde_json::json!({"type": "FeatureCollection", "features": [item("T1", "2024-01-01"), item("T1", "2024-01-17"), item("T2", "2024-01-01")]});
+    let (api, _) = serve_ranged_files(vec![("/v1/search".into(), found.to_string().into_bytes())]);
+    serde_json::json!({"url": format!("{api}/v1"), "collection": "cube", "asset": "NDVI", "bbox": [10, 45, 11, 46],
+        "start": "2024-01-01", "end": "2024-01-31", "range": "auto"})
+}

@@ -4,17 +4,24 @@ use rustgis_engine::{Project, Session, cmd};
 use serde_json::{Value, json};
 
 pub mod credit_fixture;
+pub mod esri_package_fixture;
 pub mod export_files_fixture;
+pub mod georeference_fixture;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpkg_regression_fixture;
 pub mod layer_fixtures;
+pub mod layout_anchor_fixture;
 pub mod layout_notices;
 pub mod mesh_fixture;
 pub mod picture_fixture;
+pub mod plugin_fixture;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod postgres_fixture;
 pub mod raster_fixture;
 pub mod scaled_raster_fixture;
 pub mod session_fixtures;
 pub mod temp_dir;
+pub mod zarr_fixture;
 
 pub static NO_CLASS_LABELS: rustgis_map::layout::ClassLabels = rustgis_map::layout::ClassLabels::NONE;
 pub static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
@@ -102,6 +109,18 @@ pub fn numbered_points(values: &[i64]) -> Session {
     let id = s.map_mut().add_dataset(ds);
     s.active_layer = Some(id);
     s
+}
+
+/// A GIF image as base64: read by the desktop's decoder (the engine's `gif` feature), not taken as
+/// a marker.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gif_base64() -> String {
+    use base64::Engine;
+    let mut gif = Vec::new();
+    image::RgbaImage::from_pixel(8, 4, image::Rgba([30, 200, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut gif), image::ImageFormat::Gif)
+        .unwrap();
+    base64::engine::general_purpose::STANDARD.encode(&gif)
 }
 
 /// Removes the file when dropped.

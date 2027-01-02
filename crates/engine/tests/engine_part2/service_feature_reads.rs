@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 mod esripbf_answers;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::common::picture_fixture::gif_base64;
+use crate::common::gif_base64;
 
 /// An ArcGIS layer's description is read first: a layer that pages is read in pages ordered by its
 /// object ids, from the start, and its query as it is (whose first page, in the server's own

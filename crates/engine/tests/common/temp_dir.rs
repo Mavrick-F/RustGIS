@@ -16,3 +16,9 @@ impl Drop for Dir {
         std::fs::remove_dir_all(&self.0).ok();
     }
 }
+
+/// `name` in the temporary folder, in full: an agent's relative path is refused while the
+/// project isn't saved (#3390).
+pub fn temp_path(name: &str) -> String {
+    std::env::temp_dir().join(name).display().to_string()
+}

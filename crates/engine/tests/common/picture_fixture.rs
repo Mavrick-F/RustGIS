@@ -19,18 +19,6 @@ pub fn png_b64(w: u32, h: u32, colours: impl Fn(u32, u32) -> [u8; 3]) -> String 
     base64::engine::general_purpose::STANDARD.encode(pm.encode_png().unwrap())
 }
 
-/// A GIF image as base64: read by the desktop's decoder (the engine's `gif` feature), not taken as
-/// a marker.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn gif_base64() -> String {
-    use base64::Engine;
-    let mut gif = Vec::new();
-    image::RgbaImage::from_pixel(8, 4, image::Rgba([30, 200, 30, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut gif), image::ImageFormat::Gif)
-        .unwrap();
-    base64::engine::general_purpose::STANDARD.encode(&gif)
-}
-
 /// Removed however the test ends.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Dir(pub std::path::PathBuf);
@@ -50,4 +38,33 @@ pub fn picture_world(test: &str) -> (Dir, Session) {
     let mut s = super::world();
     s.run("layout.new", &json!({"name": "L"})).unwrap();
     (dir, s)
+}
+
+/// A PNG of a few kilobytes, one pixel wider than a marker's image takes (2048 × 2048).
+pub fn too_many_pixels_png() -> Vec<u8> {
+    let mut png = Vec::new();
+    image::GrayImage::from_pixel(2049, 2048, image::Luma([90]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png
+}
+
+/// A `w` x `h` PNG of one colour written to `name` in `dir`: its path, and its image as base64.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn png_file(dir: &Dir, name: &str, (w, h): (u32, u32), colour: [u8; 3]) -> (String, String) {
+    use base64::Engine as _;
+    let b64 = png_b64(w, h, |_, _| colour);
+    let path = dir.0.join(name);
+    std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode(&b64).unwrap()).unwrap();
+    (path.display().to_string(), b64)
+}
+
+/// The image and file of picture `id` in the layout named `layout`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn picture_in(s: &Session, layout: &str, id: &serde_json::Value) -> (String, Option<String>) {
+    let l = s.project.layouts.iter().find(|l| l.name == layout).unwrap();
+    match &l.element(id.as_u64().unwrap() as u32).unwrap().kind {
+        rustgis_map::layout::ElementKind::Picture { image, source, .. } => (image.clone(), source.clone()),
+        k => panic!("not a picture: {k:?}"),
+    }
 }
