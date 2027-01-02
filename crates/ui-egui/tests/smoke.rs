@@ -3968,6 +3968,8 @@ fn start_with_a_project_file_or_the_last_one() {
             ..Default::default()
         }
     };
+    // On the heap: as many apps as this test opens don't fit on a test thread's stack on Windows.
+    let opened = |services| Box::new(RustGisApp::with_sample().with_services(services));
     let dir = std::env::temp_dir().join(format!("rustgis-start-with-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // Removed however the test ends, passed or failed.
@@ -3984,7 +3986,7 @@ fn start_with_a_project_file_or_the_last_one() {
 
     // Saving records the last project, by its full path. It's saved in a projection that is
     // neither the default nor the Start-up one.
-    let mut app = RustGisApp::with_sample().with_services(services());
+    let mut app = opened(services());
     app.run("map.projection", json!({"type": "EPSG:3010"})).unwrap();
     app.run("project.saveAs", json!({"path": shown(&a)})).unwrap();
     assert_eq!(pref("last_project"), Some(shown(&a)));
@@ -3993,7 +3995,7 @@ fn start_with_a_project_file_or_the_last_one() {
     let r = app.run("ui.startup", json!({"project": "last", "projection": "robinson", "extent": [10.5, 55.0, 24.5, 69.5]})).unwrap();
     assert_eq!((r["project"].clone(), r["lastProject"].clone()), (json!("last"), json!(shown(&a))));
     assert_eq!(pref("start_project").as_deref(), Some("last"));
-    let mut started = RustGisApp::with_sample().with_services(services());
+    let mut started = opened(services());
     started.start(&Default::default()).unwrap();
     assert_eq!(started.session.path.as_deref(), Some(a.as_path()));
     assert_eq!(started.session.map().projection.code(), "EPSG:3010");
@@ -4001,12 +4003,12 @@ fn start_with_a_project_file_or_the_last_one() {
     assert!(!started.session.dirty() && !started.session.can_undo());
     // A shell's blank wins: a file on the command line (true) or --sample (false).
     for (blank, sample) in [(true, false), (false, true)] {
-        let mut shell = RustGisApp::with_sample().with_services(services());
+        let mut shell = opened(services());
         shell.start(&rustgis_ui_egui::Start { blank: Some(blank), ..Default::default() }).unwrap();
         assert!(shell.session.path.is_none() && shell.session.map().layers.is_empty() != sample, "blank: {blank}");
     }
     // After a crash, the start-up project (which may be what crashed) isn't opened.
-    let mut crashed = RustGisApp::with_sample().with_services(services());
+    let mut crashed = opened(services());
     crashed.start(&rustgis_ui_egui::Start { after_crash: true, ..Default::default() }).unwrap();
     assert!(crashed.session.path.is_none() && !crashed.session.map().layers.is_empty());
     assert!(crashed.session.notices.iter().any(|n| n.error), "{:?}", crashed.session.notices);
@@ -4027,7 +4029,7 @@ fn start_with_a_project_file_or_the_last_one() {
     app.run("project.saveAs", json!({"path": shown(&b)})).unwrap();
     let r = app.run("ui.startup", json!({"project": {"path": shown(&a)}})).unwrap();
     assert_eq!(r["project"], json!({"path": shown(&a)}));
-    let mut started = RustGisApp::with_sample().with_services(services());
+    let mut started = opened(services());
     assert_eq!(started.ui.last_project, Some(shown(&b)));
     started.start(&Default::default()).unwrap();
     assert_eq!(started.session.path.as_deref(), Some(a.as_path()), "the picked project, not the last one");
@@ -4041,19 +4043,19 @@ fn start_with_a_project_file_or_the_last_one() {
 
     // A project that no longer opens leaves the sample, says why, and is tried again next time.
     std::fs::remove_file(&a).unwrap();
-    let mut started = RustGisApp::with_sample().with_services(services());
+    let mut started = opened(services());
     started.start(&Default::default()).unwrap();
     assert!(started.session.path.is_none() && !started.session.map().layers.is_empty());
     assert!(started.session.notices.iter().any(|n| n.error && n.text.contains("a.rgis")), "{:?}", started.session.notices);
     assert_eq!(pref("start_project"), Some(format!("file:{}", shown(&a))));
     // A stored path is trimmed, and one that isn't a project file isn't opened.
     store.lock().unwrap().insert("start_project".into(), format!("file:  {}  ", shown(&b)));
-    let mut started = RustGisApp::with_sample().with_services(services());
+    let mut started = opened(services());
     assert_eq!(started.ui.start_with, rustgis_ui_egui::StartWith::File(shown(&b)));
     started.start(&Default::default()).unwrap();
     assert_eq!(started.session.path.as_deref(), Some(b.as_path()));
     store.lock().unwrap().insert("start_project".into(), format!("file:{}", shown(&dir.join("notes.txt"))));
-    let mut started = RustGisApp::with_sample().with_services(services());
+    let mut started = opened(services());
     started.start(&Default::default()).unwrap();
     assert!(started.session.path.is_none() && started.session.notices.iter().any(|n| n.error && n.text.contains("notes.txt")));
     // Back to the sample, as `blank` still says.
@@ -4070,7 +4072,7 @@ fn start_with_a_project_file_or_the_last_one() {
             ..Default::default()
         }
     };
-    let mut browser = RustGisApp::with_sample().with_services(web(&store));
+    let mut browser = opened(web(&store));
     assert_eq!(browser.ui.start_with, rustgis_ui_egui::StartWith::Sample);
     // Refused before the path is looked at: a missing one says so too.
     for path in [shown(&b), shown(&dir.join("missing.rgis"))] {

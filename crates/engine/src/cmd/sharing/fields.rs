@@ -352,14 +352,15 @@ pub(super) fn again(s: &Session, kind: &str, p: &Value, q: &mut Value) -> Result
     if was.whole() {
         return Ok(());
     }
+    let same_map = was.map == now.map;
     for l in &mut now.layers {
-        let Some(was) = was.layers.iter().find(|w| was.map == now.map && w.same_fields(l)) else {
+        let Some(saved) = was.layers.iter().find(|w| same_map && w.same_fields(l)) else {
             return Err(format!(
                 "fields were left out when this was shared, and '{}' wasn't in it with the fields it has now: give \"fields\", or share it again with Share As",
                 l.name
             ));
         };
-        l.follow(was);
+        l.follow(saved);
     }
     q["fields"] = if kind == "webMap" { now.given_for_map() } else { now.given_for_layer() };
     Ok(())

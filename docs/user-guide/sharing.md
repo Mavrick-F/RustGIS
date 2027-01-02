@@ -307,8 +307,9 @@ style. The next share of the layer starts from the same ticks, until RustGIS is 
 - A web layer's style can't use an attribute the data lacks. It then draws every feature with one
   symbol, or without labels, and a notice says which.
 - **Save Web Map** and **Replace Web Layer** leave the same attributes out again. They refuse when
-  the layers or their attributes aren't the ones you chose from, or when the shared file is gone:
-  share the map or layer again, or give `fields`.
+  the layers or their attributes aren't the ones you chose from. They also refuse when the shared
+  file is gone and attributes were left out of anything shared since RustGIS was opened. Share the
+  map or layer again, or give `fields`.
 
 In a command, `fields` chooses them: `[{"layer": "Sites", "fields": ["name"]}]` for a web map, where
 a layer not given keeps every attribute, and `["name"]` for a web layer.
