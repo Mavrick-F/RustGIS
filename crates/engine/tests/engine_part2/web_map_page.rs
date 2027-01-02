@@ -275,10 +275,51 @@ fn a_web_layers_feature_ids_dont_give_away_a_key_left_out() {
         s.run("share.webLayer", &json!({"layer": "Sites", "path": &out, "fields": fields})).unwrap();
         let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ChangedFeatureIds)).collect();
         assert_eq!(said.len(), usize::from(numbered), "{said:?}");
-        assert!(said.iter().all(|n| n.text.contains("1 feature(s)") && n.text.contains("the values of key")));
+        assert!(said.iter().all(|n| n.text.contains("1 feature(s)") && n.text.contains("could give away the fields it leaves out")));
         let files = rustgis_data::zip::read(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(files.iter().filter(|(_, b)| String::from_utf8_lossy(b).contains("987654")).count(), holding);
     }
+}
+
+#[test]
+fn ids_that_arent_a_fields_values_now_are_not_shared_without_it() {
+    // A negative key, and one edited in all but a row, each with its features' ids.
+    for (keys, ids) in [(vec![-5], vec![(-5i64).cast_unsigned()]), (vec![987_654, 333_333], vec![987_654, 222_222])] {
+        let mut s = new_session(Project::default());
+        let mut ds = Dataset::new("Sites", GeometryType::Point, ["key", "note"].map(|f| Field::new(f, FieldType::Integer)).to_vec());
+        for (row, (key, id)) in keys.iter().zip(&ids).enumerate() {
+            ds.push(Some(Geometry::Point(Coord::new(row as f64, 0.0))), vec![Cell::Int(*key), Cell::Int(7)]);
+            ds.features.set_id(row, *id);
+        }
+        s.map_mut().add_dataset(ds);
+        let dir = Dir::new("web-layer-key-edited");
+        let out = dir.0.join("layer.zip");
+        let mark = s.notice_mark();
+        s.run("share.webLayer", &json!({"layer": "Sites", "path": &out, "fields": ["note"]})).unwrap();
+        assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::ChangedFeatureIds)));
+        for (name, bytes) in rustgis_data::zip::read(&std::fs::read(&out).unwrap()).unwrap() {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(ids.iter().all(|id| !text.contains(&id.to_string())), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_dialog_never_ticks_a_field_left_out_that_takes_anothers_name() {
+    use rustgis_engine::cmd::sharing::fields::to_choose;
+    let mut ds = places("Sites", "private");
+    ds.fields[0].name = "note".into();
+    let mut s = new_session(Project::default());
+    let id = s.map_mut().add_dataset(ds);
+    let dir = Dir::new("share-fields-survivor");
+    s.run("share.webLayer", &json!({"layer": "Sites", "path": dir.0.join("layer.zip"), "fields": ["note"]})).unwrap();
+    let ticks = |s: &Session| to_choose(s, Some(id)).unwrap().layers[0].fields.iter().map(|f| f.on).collect::<Vec<_>>();
+    assert_eq!(ticks(&s), [true, false]);
+    // The one left out is written as `note` now.
+    let l = s.map_mut().layer_mut(id).unwrap();
+    l.dataset.fields.remove(0);
+    l.dataset.features.remove_column(0);
+    assert_eq!(ticks(&s), [false]);
 }
 
 /// On a disk that ignores case, as a Mac's or Windows', both names are one file.
@@ -398,6 +439,29 @@ fn a_shared_web_layer_has_the_chosen_fields_in_none_of_its_files_but_its_colours
     assert!(s.notices_since(0).iter().any(|n| n.text.contains("still set its symbols") && n.text.contains("Sites (note)")));
     let l = s.map().layer(id).unwrap();
     assert!(l.dataset.fields.len() == 2 && l.labels.enabled && l.renderer.field() == Some("note"), "the layer itself is as it was");
+}
+
+#[test]
+fn widths_by_an_expression_on_a_field_left_out_are_named() {
+    let mut s = new_session(Project::default());
+    let mut ds = Dataset::new("Roads", GeometryType::Polyline, ["lanes", "width"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+    for (i, y) in [0.0, 1.0].into_iter().enumerate() {
+        let line = Geometry::Line(vec![vec![Coord::new(0.0, y), Coord::new(1.0, y)]]);
+        ds.push(Some(line), vec![Cell::Float(i as f64 + 1.0), Cell::Float(i as f64 + 2.0)]);
+    }
+    let id = s.map_mut().add_dataset(ds);
+    s.run("layer.symbolBy", &json!({"layer": "Roads", "strokeWidth": "width"})).unwrap();
+    s.run("layer.sizeBy", &json!({"layer": "Roads", "field": "lanes"})).unwrap();
+    assert!(s.map().layer(id).unwrap().size_by.is_some());
+    let dir = Dir::new("web-layer-widths");
+    let out = dir.0.join("layer.zip");
+    for (fields, lost) in [(json!(["lanes", "width"]), false), (json!(["lanes"]), true)] {
+        let mark = s.notice_mark();
+        s.run("share.webLayer", &json!({"layer": "Roads", "path": &out, "fields": fields})).unwrap();
+        let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ApproximatedStyle)).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].text.contains("without its widths by expression"), lost, "{said:?}");
+    }
 }
 
 #[test]

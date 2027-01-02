@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
-use rustgis_data::Field;
 use rustgis_data::loss::LossCode;
 use rustgis_data::query::{parse_fields, reads_field};
+use rustgis_data::{Field, ValueRef};
 use rustgis_map::{Layer, Map, symbology::Renderer};
 use serde_json::{Value, json};
 
@@ -60,11 +60,16 @@ impl LayerFields {
         self.instance == other.instance && self.named().eq(other.named())
     }
 
-    /// Ticks what `was` had ticked.
+    /// Ticks what `was` had ticked. Where it left some out, a field new since isn't ticked, nor are
+    /// those named alike when there are more or fewer of them: which is which can't be told.
     pub fn follow(&mut self, was: &Self) {
-        for f in &mut self.fields {
-            f.on = was.keeps(&f.name);
-        }
+        let alike = |fields: &[FieldTick], own: &str| fields.iter().filter(|f| f.own == own).count();
+        let on = self.fields.iter().map(|f| {
+            let same = |w: &&FieldTick| w.own == f.own && w.name == f.name;
+            was.whole() || was.fields.iter().find(same).is_some_and(|w| w.on) && alike(&was.fields, &f.own) == alike(&self.fields, &f.own)
+        });
+        let on: Vec<bool> = on.collect();
+        self.fields.iter_mut().zip(on).for_each(|(f, on)| f.on = on);
     }
 
     /// Each field's name in the layer and in the files. Both, as a field can come to be written under
@@ -378,6 +383,7 @@ pub(super) fn kept(l: &Layer, fields: &Fields) -> (Layer, Vec<String>) {
         } else if width_expression(l) && !width_expression(&out) {
             // The expression isn't in the style either way, and the map doesn't draw these widths.
             out.size_by = None;
+            lost.push("its widths by expression".into());
         }
     }
     let label = &l.labels.default;
@@ -388,26 +394,24 @@ pub(super) fn kept(l: &Layer, fields: &Fields) -> (Layer, Vec<String>) {
     (out, lost)
 }
 
-/// The fields left out of `l` whose values are its features' ids, as a database's key is: most of
-/// them, as some may have been edited since, while a count or class is some row's id by chance.
-pub(super) fn ids_left_out(l: &Layer, fields: &Fields) -> Result<Vec<String>, String> {
-    let Some(ticks) = fields.layer(l.id).filter(|f| !f.whole()) else { return Ok(Vec::new()) };
-    let mut keys = Vec::new();
-    for (i, tick) in ticks.fields.iter().enumerate().filter(|(_, f)| !f.on) {
-        let (mut given, mut same) = (0usize, 0usize);
-        for (row, f) in l.dataset.features.rows().enumerate() {
-            if row % 4096 == 0 {
-                rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            }
-            let value = f.value(i);
-            given += usize::from(!value.is_null());
-            same += usize::from(value.as_f64() == Some(f.id() as f64));
+/// Whether `l`'s features are numbered in files without some of its fields: their ids can be the
+/// values of a database's key, also one edited since. Row numbers, and ids a field kept shows, tell
+/// nothing more.
+pub(super) fn numbered(l: &Layer, fields: &Fields) -> Result<bool, String> {
+    let Some(ticks) = fields.layer(l.id).filter(|f| !f.whole()) else { return Ok(false) };
+    let mut keys: Vec<usize> = ticks.fields.iter().enumerate().filter(|(_, f)| f.on).map(|(i, _)| i).collect();
+    let mut in_order = true;
+    for ((row, f), n) in l.dataset.features.rows().enumerate().zip(1u64..) {
+        if row % 4096 == 0 {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        if same * 2 > given {
-            keys.push(tick.name.clone());
+        in_order &= f.id() == n;
+        keys.retain(|i| matches!(f.value(*i), ValueRef::Int(key) if key.cast_unsigned() == f.id()));
+        if !in_order && keys.is_empty() {
+            return Ok(true);
         }
     }
-    Ok(keys)
+    Ok(false)
 }
 
 /// Says what leaving fields out of `kind`, shared with `p`, did to its style, and which of them

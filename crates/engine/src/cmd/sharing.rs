@@ -570,14 +570,13 @@ fn share_bytes_inner(
             }
             let mut unplaced = Unplaced::default();
             let mut limited = 0usize;
-            let keys = fields.as_ref().map_or(Ok(Vec::new()), |f| fields::ids_left_out(&l, f))?;
-            let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, (feature_limit, fields.as_ref(), !keys.is_empty()))?;
-            if !keys.is_empty() {
+            let numbered = fields.as_ref().map_or(Ok(false), |f| fields::numbered(&l, f))?;
+            let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, (feature_limit, fields.as_ref(), numbered))?;
+            if numbered {
                 let text = format!(
-                    "{}: its {} feature(s) are numbered from 1 in the web layer, as their ids were the values of {}, which it leaves out",
+                    "{}: its {} feature(s) are numbered from 1 in the web layer, as their own ids could give away the fields it leaves out",
                     l.name,
-                    l.dataset.features.len(),
-                    keys.join(", ")
+                    l.dataset.features.len()
                 );
                 s.notify_loss(LossCode::ChangedFeatureIds, text.into());
             }

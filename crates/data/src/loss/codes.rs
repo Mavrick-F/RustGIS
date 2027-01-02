@@ -697,9 +697,9 @@ loss_codes! {
     ChangedFeatureIds => (
         "changed.feature-ids",
         Changed,
-        "Features were numbered from 1, as their own ids were the values of a field left out of the files.",
-        "Share the field the notice names too, to keep the features' own ids.",
-        "sharing a web layer (`share.webLayer`, `share.replaceWebLayer`) without the key field of a layer, such as a MySQL table's.",
+        "Features were numbered from 1, as their own ids could give away a field left out of the files.",
+        "Share every field, or the key field the ids come from, to keep the features' own ids.",
+        "sharing a web layer (`share.webLayer`, `share.replaceWebLayer`) without some of a layer's fields, where its features' ids aren't their row numbers or the values of a field shared, such as the key of a MySQL table.",
     ),
     ChangedCsvGuard => (
         "changed.csv-guard",

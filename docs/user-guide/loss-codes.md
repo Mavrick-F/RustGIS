@@ -1003,11 +1003,11 @@ is removed.
 
 ### `changed.feature-ids` { #changed.feature-ids }
 
-Features were numbered from 1, as their own ids were the values of a field left out of the files.
+Features were numbered from 1, as their own ids could give away a field left out of the files.
 
-**Where you see it:** sharing a web layer (`share.webLayer`, `share.replaceWebLayer`) without the key field of a layer, such as a MySQL table's.
+**Where you see it:** sharing a web layer (`share.webLayer`, `share.replaceWebLayer`) without some of a layer's fields, where its features' ids aren't their row numbers or the values of a field shared, such as the key of a MySQL table.
 
-**What to do:** Share the field the notice names too, to keep the features' own ids.
+**What to do:** Share every field, or the key field the ids come from, to keep the features' own ids.
 
 ### `changed.csv-guard` { #changed.csv-guard }
 

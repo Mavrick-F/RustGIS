@@ -301,8 +301,9 @@ style. The next share of the layer starts from the same ticks, until RustGIS is 
 - The page still draws each feature as the map does. Where an attribute left out sets a layer's
   colours or sizes, people can tell something of its values from them: the dialog says so beside
   it, and so does a notice. Share the layer with another symbology to avoid that.
-- Where an attribute left out is the key a layer's feature IDs come from, as in a MySQL table, a web
-  layer numbers the features from 1 instead, and a notice says so.
+- A layer's feature IDs can be the values of a database key. With attributes left out, a web layer
+  numbers its features from 1 instead, and a notice says so, unless the IDs are the row numbers
+  already or an attribute you share has them.
 - A web layer's style can't use an attribute the data lacks. It then draws every feature with one
   symbol, or without labels, and a notice says which.
 - **Save Web Map** and **Replace Web Layer** leave the same attributes out again. They refuse when
