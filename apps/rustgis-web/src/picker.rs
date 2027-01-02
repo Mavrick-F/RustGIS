@@ -86,19 +86,32 @@ pub(crate) fn discard_failed_cst_markers(read: &mut Vec<(String, Vec<u8>)>, mark
 /// The extensions the browser's Add Data dialog offers: the formats read, a Shapefile's loose parts,
 /// styles, geotagged photos, tile packages, rasters and elevation models.
 pub(crate) fn data_extensions() -> Vec<&'static str> {
-    use rustgis_engine::data::{formats::by_extension, io::READ_EXTENSIONS, raster::ELEVATION_EXTENSIONS};
+    use rustgis_engine::data::{formats::by_extension, io::READ_EXTENSIONS, raster};
 
+    let mut exts = Vec::new();
+    let mut push_unique = |ext: &'static str| {
+        if !exts.contains(&ext) {
+            exts.push(ext);
+        }
+    };
+    for &ext in READ_EXTENSIONS {
+        push_unique(ext);
+    }
     // Loose Shapefiles can be picked together with their companion files.
-    let parts =
-        by_extension("shp").into_iter().flat_map(|format| format.companions.iter().copied()).filter(|ext| !READ_EXTENSIONS.contains(ext));
-    READ_EXTENSIONS
-        .iter()
-        .copied()
-        .chain(parts)
-        // Styles picked beside their data, geotagged photos, tile packages and rasters.
-        .chain(["qml", "jpg", "jpeg", "mbtiles", "tif", "tiff", "asc", "grb", "grib", "grb2", "grib2", "hdf"])
-        .chain(ELEVATION_EXTENSIONS)
-        .collect()
+    for ext in by_extension("shp").into_iter().flat_map(|format| format.companions.iter().copied()) {
+        push_unique(ext);
+    }
+    // Styles picked beside their data, tile packages and HDF4 rasters read natively in the browser.
+    for ext in ["qml", "mbtiles", "hdf"] {
+        push_unique(ext);
+    }
+    // Every raster format RustGIS reads natively in the browser (excluding GrADS `.ctl`, read by path).
+    for &ext in raster::READ_EXTENSIONS {
+        if ext != "ctl" {
+            push_unique(ext);
+        }
+    }
+    exts
 }
 
 /// A Shapefile's parts, picked together or zipped.
@@ -234,5 +247,25 @@ mod tests {
         assert_eq!(filter_extensions("item"), Some(rustgis_ui_egui::ITEM_EXTS));
         assert_eq!(filter_extensions("geolibre"), Some(rustgis_ui_egui::GEOLIBRE_EXTS));
         assert_eq!(filter_extensions("unknown"), None);
+    }
+
+    #[test]
+    fn data_extensions_includes_png_and_all_browser_raster_read_extensions_without_duplicates() {
+        let exts = data_extensions();
+        assert!(exts.contains(&"png"), "browser data_extensions() should include \"png\"");
+        for &ext in rustgis_engine::data::raster::READ_EXTENSIONS {
+            if ext == "ctl" {
+                assert!(!exts.contains(&ext), "browser data_extensions() should exclude path-only \"ctl\"");
+            } else {
+                assert!(exts.contains(&ext), "browser data_extensions() is missing raster::READ_EXTENSIONS entry \"{ext}\"");
+            }
+        }
+        for ext in ["qml", "mbtiles", "hdf", "shx", "prj", "dbf"] {
+            assert!(exts.contains(&ext), "browser data_extensions() should keep \"{ext}\"");
+        }
+        let mut seen = HashSet::new();
+        for ext in &exts {
+            assert!(seen.insert(*ext), "duplicate extension \"{ext}\" in browser data_extensions()");
+        }
     }
 }

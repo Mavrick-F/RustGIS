@@ -488,29 +488,59 @@ pub const ESRI_PACKAGE_EXTS: [&str; 5] = ["ppkx", "mpkx", "lpkx", "mpk", "lpk"];
 /// dialogs can't differ.
 pub(crate) fn add_data_extensions() -> Vec<&'static str> {
     let mut exts = Vec::new();
-    exts.extend_from_slice(rustgis_engine::data::io::READ_EXTENSIONS);
-    exts.extend([
-        "jpg", "jpeg", "duckdb", "ddb", "pmtiles", "mbtiles", "dwg", "gdbtable", "tab", "osm", "tif", "tiff", "asc", "grb", "grib", "grb2",
-        "grib2",
-    ]);
-    exts.extend_from_slice(&rustgis_engine::data::raster::ELEVATION_EXTENSIONS);
-    // GrADS descriptors, read by path with the data file they name (#3888).
-    #[cfg(not(target_arch = "wasm32"))]
-    exts.extend(["ctl"]);
+    let mut push_unique = |slice: &[&'static str]| {
+        for &ext in slice {
+            if !exts.contains(&ext) {
+                exts.push(ext);
+            }
+        }
+    };
+    push_unique(rustgis_engine::data::io::READ_EXTENSIONS);
+    push_unique(&["duckdb", "ddb", "pmtiles", "mbtiles", "dwg", "gdbtable", "tab", "osm"]);
+    // Every raster format RustGIS reads natively, including png, jpg/jpeg, tif/tiff, asc, GRIB,
+    // elevation tiles, and on desktop GrADS `.ctl` descriptors read by path with their data file (#3888).
+    for &ext in rustgis_engine::data::raster::READ_EXTENSIONS {
+        if cfg!(target_arch = "wasm32") && ext == "ctl" {
+            continue;
+        }
+        push_unique(&[ext]);
+    }
     // HDF4 rasters (MODIS), read natively; the desktop's list has `.hdf` among GDAL's.
     #[cfg(target_arch = "wasm32")]
-    exts.push("hdf");
+    push_unique(&["hdf"]);
     // Rasters GDAL reads (every one it is asked to read).
     #[cfg(not(target_arch = "wasm32"))]
-    exts.extend_from_slice(rustgis_engine::data::raster::gdal::EXTENSIONS);
+    push_unique(rustgis_engine::data::raster::gdal::EXTENSIONS);
     // PDF pages, GeoPDFs placed by their coordinates, where this build reads them (#2336).
     if rustgis_engine::data::raster::PDF_PAGES {
-        exts.extend(["pdf"]);
+        push_unique(&["pdf"]);
     }
     // ArcGIS packages, unpacked and their data added (#4159).
     #[cfg(not(target_arch = "wasm32"))]
-    exts.extend_from_slice(&ESRI_PACKAGE_EXTS);
+    push_unique(&ESRI_PACKAGE_EXTS);
     exts
+}
+
+#[cfg(test)]
+mod add_data_extensions_tests {
+    use super::add_data_extensions;
+    use std::collections::HashSet;
+
+    #[test]
+    fn add_data_extensions_includes_png_and_all_raster_read_extensions_without_duplicates() {
+        let exts = add_data_extensions();
+        assert!(exts.contains(&"png"), "add_data_extensions() should include \"png\"");
+        for &ext in rustgis_engine::data::raster::READ_EXTENSIONS {
+            if cfg!(target_arch = "wasm32") && ext == "ctl" {
+                continue;
+            }
+            assert!(exts.contains(&ext), "add_data_extensions() is missing raster::READ_EXTENSIONS entry \"{ext}\"");
+        }
+        let mut seen = HashSet::new();
+        for ext in &exts {
+            assert!(seen.insert(*ext), "duplicate extension \"{ext}\" in add_data_extensions()");
+        }
+    }
 }
 
 /// What Open's file filter is called, in the interface's language.
