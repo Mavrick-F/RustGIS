@@ -766,7 +766,7 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
         make_room(s)?;
     }
     rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
-    s.shared_fields.record(&path, fields);
+    s.shared_fields.record(kind, &path, fields);
     s.retain_written_notices(written);
     let t = now();
     let shared = &mut s.project.shared;
@@ -825,7 +825,8 @@ fn download_share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
             "Shared {name} as the download {path}; it isn't listed under Jobs, as the web app can't update a downloaded file (share it again to replace it)"
         );
         let file = path.to_string();
-        let taken: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s| s.shared_fields.record(&file, fields));
+        let kind = kind.to_string();
+        let taken: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s| s.shared_fields.record(&kind, &file, fields));
         Ok(super::exports::Made { done: Some(done), taken: Some(taken), ..super::exports::Made::new(bytes, answer) })
     })
 }
@@ -1135,7 +1136,7 @@ fn share_work(
                 return Err(format!("shared item {expected_id} was removed or replaced before the update finished"));
             }
             // A later share of it may have left out fields that this one has.
-            if s.shared_fields.write_of(&path) != last_write {
+            if s.shared_fields.write_of(&path) > last_write {
                 return Err(format!("{path} was shared again while this was being written, so this one was dropped"));
             }
             revalidate_store(s, store_snapshot.as_ref())?;
@@ -1153,7 +1154,7 @@ fn share_work(
                 let _probe = rustgis_analysis::control::install_progress(control);
                 file.commit().map_err(|e| super::exports::io_error(&e, &path))?;
             }
-            s.shared_fields.record(&path, fields);
+            s.shared_fields.record(kind, &path, fields);
             let written_before = s.notice_mark();
             super::exports::say_coded(
                 s,

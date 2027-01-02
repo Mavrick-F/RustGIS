@@ -2,9 +2,7 @@
 //! held when this session last wrote it.
 
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rustgis_data::loss::LossCode;
 use rustgis_data::query::{parse_fields, reads_field};
@@ -66,7 +64,7 @@ impl LayerFields {
         let alike = |fields: &[FieldTick], own: &str| fields.iter().filter(|f| f.own == own).count();
         let on = self.fields.iter().map(|f| {
             let same = |w: &&FieldTick| w.own == f.own && w.name == f.name;
-            was.whole() || was.fields.iter().find(same).is_some_and(|w| w.on) && alike(&was.fields, &f.own) == alike(&self.fields, &f.own)
+            was.whole() || (was.fields.iter().find(same).is_some_and(|w| w.on) && alike(&was.fields, &f.own) == alike(&self.fields, &f.own))
         });
         let on: Vec<bool> = on.collect();
         self.fields.iter_mut().zip(on).for_each(|(f, on)| f.on = on);
@@ -236,72 +234,61 @@ pub fn to_choose(s: &Session, layer: Option<u32>) -> Result<Fields, String> {
     let (kind, p) = layer.map_or(("webMap", Value::Null), |id| ("webLayer", json!({"layer": id})));
     let mut fields = chosen(s, kind, &p)?.ok_or("nothing to choose from")?;
     for l in &mut fields.layers {
-        if let Some(was) = s.shared_fields.last_of(l) {
+        if let Some(was) = s.shared_fields.choices.get(&l.instance) {
             l.follow(was);
         }
     }
     Ok(fields)
 }
 
-/// What each web map and web layer written by this session holds, by its path. It follows the
+/// What each web map and web layer written by this session holds, by its file. It follows the
 /// files and not the project, so Undo, which leaves the files, doesn't change it.
 #[derive(Default)]
 pub(crate) struct Written {
     count: u64,
     files: HashMap<PathBuf, (u64, Fields)>,
-    /// The key each path had when it was last written, for when its file is gone: a name on the disk
-    /// can't be asked for then.
-    keys: HashMap<String, PathBuf>,
+    /// What each layer, by its live instance, was last shared with in any file.
+    choices: HashMap<u64, LayerFields>,
 }
 
-/// One key for a file, however its path is written: by its name on the disk where it exists, as
-/// `Map.html` and `map.html` can be one file, and a folder can be a link to another. A link to a
-/// file is that file, there or not, as a write puts it there.
-fn key(path: &str) -> PathBuf {
+/// The file at `path`, however the path is written: by its name on the disk, as `Map.html` and
+/// `map.html` can be one file, and links are followed. `None` once it is gone.
+fn file(path: &Path) -> Option<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let target = rustgis_data::io::link_target(Path::new(path));
-        let path = target.as_deref().unwrap_or(Path::new(path));
-        let on_disk = std::fs::canonicalize(path).ok().map(|p| super::upload_lock_key(&p)).or_else(|| super::canonical_parent_key(path));
-        on_disk.unwrap_or_else(|| super::upload_lock_key(path))
-    }
+    return std::fs::canonicalize(path).ok();
     #[cfg(target_arch = "wasm32")]
-    PathBuf::from(path)
+    Some(path.to_path_buf())
 }
 
 impl Written {
-    pub(super) fn record(&mut self, path: &str, fields: Option<Fields>) {
+    /// Keeps what `kind` was just written to `path` with.
+    pub(super) fn record(&mut self, kind: &str, path: &str, fields: Option<Fields>) {
         let Some(mut fields) = fields else { return };
         fields.layers.append(&mut fields.hidden);
-        // A layer hidden this time keeps its choice for when it is shown and saved again.
-        if let Some((_, was)) = self.at(path).filter(|(_, was)| was.map == fields.map) {
-            let hidden = was.layers.iter().filter(|w| !fields.layers.iter().any(|l| l.same_layer(w)));
-            let hidden: Vec<_> = hidden.cloned().collect();
+        self.choices.extend(fields.layers.iter().map(|l| (l.instance, l.clone())));
+        let now = file(Path::new(path)).unwrap_or_else(|| PathBuf::from(path));
+        // A file written again under its name in another case can have that name from then on.
+        let names: Vec<PathBuf> = self.files.keys().filter(|f| **f == now || file(f).as_ref() == Some(&now)).cloned().collect();
+        let was = names.iter().filter_map(|f| self.files.remove(f)).max_by_key(|(n, _)| *n);
+        // A layer hidden this time keeps its choice for when it is shown and the map saved again.
+        if let Some((_, was)) = was.filter(|(_, was)| kind == "webMap" && was.map == fields.map) {
+            let hidden = was.layers.into_iter().filter(|w| !fields.layers.iter().any(|l| l.same_layer(w)));
+            let hidden: Vec<_> = hidden.collect();
             fields.layers.extend(hidden);
         }
         self.count += 1;
-        let key = key(path);
-        self.keys.insert(path.to_string(), key.clone());
-        self.files.insert(key, (self.count, fields));
+        self.files.insert(now, (self.count, fields));
     }
 
-    /// The last write of `path`. The disk is asked only when there is something to find.
+    /// The last write of the file at `path`. The disk is asked only when there is something to find.
     fn at(&self, path: &str) -> Option<&(u64, Fields)> {
-        if self.files.is_empty() {
-            return None;
-        }
-        self.files.get(&key(path)).or_else(|| self.files.get(self.keys.get(path)?))
+        if self.files.is_empty() { None } else { self.files.get(&file(Path::new(path))?) }
     }
 
     /// Which write of `path` was the last, to tell whether another has come since.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn write_of(&self, path: &str) -> Option<u64> {
         self.at(path).map(|f| f.0)
-    }
-
-    fn last_of(&self, layer: &LayerFields) -> Option<&LayerFields> {
-        let held = self.files.values().filter_map(|(n, f)| Some((n, f.layers.iter().find(|l| l.same_layer(layer))?)));
-        held.max_by_key(|(n, _)| **n).map(|(_, l)| l)
     }
 
     /// The fields of the layers that the file at `path` leaves some out of, as the command that
@@ -320,20 +307,30 @@ impl Written {
 /// Keeps the choice of a share downloaded as `name`, for the dialog to start from.
 pub fn downloaded(s: &mut Session, kind: &str, p: &Value, name: &str) {
     if let Ok(fields) = chosen(s, kind, p) {
-        s.shared_fields.record(name, fields);
+        s.shared_fields.record(kind, name, fields);
     }
 }
 
 /// Gives `q`, which updates the file of a shared item, its fields: those `p` gives, else those the
-/// file has. Refused where the layers' fields aren't those someone chose from.
+/// file has. Refused where the layers' fields aren't those someone chose from, and where the file is
+/// gone while this session left fields out of any: which it had can't be told from its path.
 pub(super) fn again(s: &Session, kind: &str, p: &Value, q: &mut Value) -> Result<(), String> {
     if let Some(given) = p.get("fields").filter(|f| !f.is_null()) {
         q["fields"] = given.clone();
         return Ok(());
     }
-    let Some((_, was)) = q.get("path").and_then(Value::as_str).and_then(|path| s.shared_fields.at(path)).filter(|f| !f.1.whole()) else {
-        return Ok(());
+    let Some(path) = q.get("path").and_then(Value::as_str) else { return Ok(()) };
+    let Some((_, was)) = s.shared_fields.at(path) else {
+        if s.shared_fields.files.values().all(|(_, f)| f.whole()) {
+            return Ok(());
+        }
+        return Err(format!(
+            "{path} isn't there as this session shared it, and fields may have been left out of it: give \"fields\", or share it again with Share As"
+        ));
     };
+    if was.whole() {
+        return Ok(());
+    }
     let Some(mut now) = chosen(s, kind, q)? else { return Ok(()) };
     for l in &mut now.layers {
         let Some(was) = was.layers.iter().find(|w| was.map == now.map && w.same_fields(l)) else {

@@ -335,27 +335,60 @@ fn a_path_in_another_case_is_the_same_file_where_the_disk_says_so() {
     let first = s.project.shared[0].id;
     s.run("share.saveWebMap", &json!({"item": first})).unwrap();
     assert_eq!(shared(&upper)["Sites"].get("note").is_none(), one_file);
-    // Its name on the disk, `Map.html`, goes with it.
-    std::fs::remove_file(&lower).unwrap();
-    let second = s.project.shared.iter().find(|i| i.path.ends_with("map.html")).unwrap().id;
-    s.run("share.saveWebMap", &json!({"item": second})).unwrap();
-    assert_eq!(shared(&lower), json!({"Sites": {"name": "Sites one"}}));
 }
 
 #[test]
-fn a_shared_file_deleted_since_is_written_again_without_the_fields_left_out() {
+fn a_shared_file_gone_since_is_asked_about_when_fields_were_left_out() {
+    let sites = json!([{"layer": "Sites", "fields": ["name"]}]);
+    for (share, save, given, file) in
+        [("share.webMap", "share.saveWebMap", sites, "Map.html"), ("share.webLayer", "share.replaceWebLayer", json!(["name"]), "Layer.zip")]
+    {
+        let mut s = new_session(Project::default());
+        s.map_mut().add_dataset(places("Sites", "private"));
+        let dir = Dir::new("Share-Fields-Gone");
+        let out = dir.0.join(file);
+        // Nothing left out: written anew, as ever.
+        s.run(share, &json!({"layer": "Sites", "path": &out})).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        s.run(save, &json!({})).unwrap();
+
+        s.run(share, &json!({"layer": "Sites", "path": &out, "fields": given})).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        let refused = s.run(save, &json!({})).unwrap_err();
+        assert!(refused.contains("isn't there as this session shared it") && !out.exists(), "{refused}");
+        s.run(save, &json!({"fields": given})).unwrap();
+        s.run(save, &json!({})).unwrap();
+        let has = if file == "Map.html" { shared(&out)["Sites"].clone() } else { in_web_layer(&out)[0].clone() };
+        assert_eq!(has, json!({"name": "Sites one"}));
+    }
+}
+
+#[test]
+fn a_web_layers_file_answers_only_for_the_layer_it_has() {
     let mut s = new_session(Project::default());
-    s.map_mut().add_dataset(places("Sites", "private"));
-    let dir = Dir::new("Share-Fields-Deleted");
-    let (page, zip) = (dir.0.join("Map.html"), dir.0.join("Layer.zip"));
-    s.run("share.webMap", &json!({"path": &page, "fields": [{"layer": "Sites", "fields": ["name"]}]})).unwrap();
-    s.run("share.webLayer", &json!({"layer": "Sites", "path": &zip, "fields": ["name"]})).unwrap();
-    std::fs::remove_file(&page).unwrap();
-    std::fs::remove_file(&zip).unwrap();
+    for name in ["Sites", "Wells", "Roads"] {
+        s.map_mut().add_dataset(places(name, "private"));
+    }
+    let dir = Dir::new("share-fields-other-layer");
+    let out = dir.0.join("layer.zip");
+    s.run("share.webLayer", &json!({"layer": "Sites", "path": &out, "fields": ["name"]})).unwrap();
+    s.run("share.webLayer", &json!({"layer": "Wells", "path": &out})).unwrap();
+    s.run("share.replaceWebLayer", &json!({"layer": "Roads"})).unwrap();
+}
+
+#[test]
+fn a_dialog_starts_from_a_layers_last_choice_not_a_map_saved_since_without_it() {
+    use rustgis_engine::cmd::sharing::fields::to_choose;
+    let mut s = new_session(Project::default());
+    let id = s.map_mut().add_dataset(places("Sites", "private"));
+    s.map_mut().add_dataset(places("Wells", "public"));
+    let dir = Dir::new("share-fields-last-choice");
+    s.run("share.webMap", &json!({"path": dir.0.join("map.html")})).unwrap();
+    s.run("share.webLayer", &json!({"layer": "Sites", "path": dir.0.join("layer.zip"), "fields": ["name"]})).unwrap();
+    s.map_mut().layer_mut(id).unwrap().visible = false;
     s.run("share.saveWebMap", &json!({})).unwrap();
-    s.run("share.replaceWebLayer", &json!({})).unwrap();
-    assert_eq!(shared(&page), json!({"Sites": {"name": "Sites one"}}));
-    assert_eq!(in_web_layer(&zip), vec![json!({"name": "Sites one"}); 3]);
+    let ticks: Vec<bool> = to_choose(&s, Some(id)).unwrap().layers[0].fields.iter().map(|f| f.on).collect();
+    assert_eq!(ticks, [true, false]);
 }
 
 #[cfg(unix)]
@@ -372,20 +405,6 @@ fn a_share_through_a_linked_folder_is_the_same_file() {
     let first = s.project.shared[0].id;
     s.run("share.saveWebMap", &json!({"item": first})).unwrap();
     assert_eq!(shared(&out("real")), json!({"Sites": {"name": "Sites one"}}));
-}
-
-#[cfg(unix)]
-#[test]
-fn a_share_through_a_link_to_a_deleted_file_leaves_the_same_fields_out() {
-    let mut s = new_session(Project::default());
-    s.map_mut().add_dataset(places("Sites", "private"));
-    let dir = Dir::new("web-map-fields-file-link");
-    let (real, alias) = (dir.0.join("real.html"), dir.0.join("alias.html"));
-    std::os::unix::fs::symlink("real.html", &alias).unwrap();
-    s.run("share.webMap", &json!({"path": &alias, "fields": [{"layer": "Sites", "fields": ["name"]}]})).unwrap();
-    std::fs::remove_file(&real).unwrap();
-    s.run("share.saveWebMap", &json!({})).unwrap();
-    assert_eq!(shared(&real), json!({"Sites": {"name": "Sites one"}}));
 }
 
 #[test]
