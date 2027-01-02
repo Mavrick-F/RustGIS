@@ -7248,8 +7248,9 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn packages_folder_for(&self, package: &str) -> Option<std::path::PathBuf> {
         // A test's own folders, whatever this computer's `RUSTGIS_PACKAGES_DIR` names.
-        #[cfg(test)]
-        if let Some(own) = self.package_folder_chosen(package).or_else(|| self.packages_folder.clone()) {
+        if PREFER_OWN_PACKAGES_FOLDER.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(own) = self.package_folder_chosen(package).or_else(|| self.packages_folder.clone())
+        {
             return Some(own);
         }
         let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
@@ -7604,4 +7605,18 @@ fn unread_notices(read: &[(&String, rustgis_map::fills::Unread)]) -> Vec<(rustgi
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// Whether a session's explicit package folders take precedence over `RUSTGIS_PACKAGES_DIR`:
+/// on in the engine's own tests (`cfg(test)` or integration tests via `common::isolate`) so tests
+/// stay inside their temporary folders even when the computer sets `RUSTGIS_PACKAGES_DIR`.
+#[cfg(not(target_arch = "wasm32"))]
+static PREFER_OWN_PACKAGES_FOLDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
+
+/// Turns preferring a session's explicit package folders over `RUSTGIS_PACKAGES_DIR` on or off:
+/// on for the engine's integration tests, which mustn't unpack into the computer's package folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn prefer_own_packages_folder(on: bool) {
+    PREFER_OWN_PACKAGES_FOLDER.store(on, std::sync::atomic::Ordering::Relaxed);
 }

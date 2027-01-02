@@ -6,8 +6,7 @@ use rustgis_engine::{
 use serde_json::json;
 
 fn session(kind: GeometryType, geometries: Vec<Option<Geometry>>) -> (Session, u32) {
-    rustgis_engine::plugins::store::set_dir(Some(std::env::temp_dir().join("rustgis-geometry-calc-test-plugins")));
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     let mut ds = Dataset::new("test", kind, vec![Field::new("result", FieldType::Double), Field::new("integer", FieldType::Integer)]);
     for g in geometries {
         ds.push(g, vec![Value::Float(99.0), Value::Int(99)]);

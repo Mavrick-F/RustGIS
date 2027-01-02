@@ -497,7 +497,7 @@ fn what_couldn_t_be_listed_is_answered_as_its_notice_says_it() {
 #[test]
 fn package_code_keeps_valid_uploads_and_other_read_failures_separate() {
     use rustgis_data::error::ErrorCode;
-    let mut s = Session::new(Project::default());
+    let mut s = crate::common::new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName": "accepted.csv", "text": "lon,lat\n1,2\n"})).unwrap();
     assert_eq!(s.map().layers.len(), 1);
     for (name, text) in [("bad.geojson", "not JSON"), ("unknown.bin", "not a vector file")] {

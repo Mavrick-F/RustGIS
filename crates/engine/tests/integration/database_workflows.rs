@@ -1,6 +1,8 @@
 use crate::common::postgres_fixture::HeldPostgres;
 use crate::common::{new_session, world};
-use crate::process_fixture::{isolate_process_test, isolate_process_test_with};
+use crate::process_fixture::isolate_process_test;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+use crate::process_fixture::isolate_process_test_with;
 use rustgis_engine::{Project, Session};
 use serde_json::{Value, json};
 

@@ -36,6 +36,8 @@ pub fn isolate() {
         rustgis_plugins::store::set_dir(Some(dir));
         #[cfg(not(target_arch = "wasm32"))]
         rustgis_data::source::shp::use_temporary_index_dir();
+        #[cfg(not(target_arch = "wasm32"))]
+        rustgis_engine::prefer_own_packages_folder(true);
         rustgis_engine::sample::keep_downloads(false);
         rustgis_engine::sample::detect_worldview(false);
     });

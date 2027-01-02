@@ -1,5 +1,4 @@
 //! Zarr time-series fixtures and serialization for tests that share the cache.
-//! Zarr time-series fixtures and serialization for tests that share the cache.
 
 use serde_json::{Value, json};
 /// The Zarr tests that read steps share the process's slice cache: one at a time, so another's
