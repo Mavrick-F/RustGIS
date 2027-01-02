@@ -1763,11 +1763,96 @@ fn a_frame_too_large_for_vectors_is_drawn_as_a_picture_and_named() {
 fn the_tokens_offered_are_the_ones_expanded() {
     let layout = Layout::new("Atlas", 100.0, 100.0);
     let info = PageInfo { page: 2, pages: 5, page_name: "North".into() };
+    let mut map = Map::new("World");
+    let mut slider = rustgis_map::time::TimeSlider::spanning(0.0, 172_800_000.0);
+    slider.format = "YYYY-MM-DD".into();
+    map.time = Some(slider);
+    let camera = map.camera;
     let tokens = rustgis_map::layout::PAGE_TOKENS.iter().chain(rustgis_map::graphics::TOKENS);
     for (token, _) in tokens {
-        assert!(!expand(token, &layout, &info, None).contains('{'), "{token}");
+        assert!(!expand(token, &layout, &info, Some((&map, camera))).contains('{'), "{token}");
     }
     assert_eq!(expand("{page} of {pages}, {pageName} · {layout}", &layout, &info, None), "2 of 5, North · Atlas");
+}
+
+#[test]
+fn the_layout_time_tokens_use_the_first_maps_slider_and_stay_written_without_one() {
+    let layout = Layout::new("Atlas", 100.0, 100.0);
+    let info = PageInfo::default();
+    let mut map = Map::new("World");
+    let start = rustgis_data::time::parse_text("2008-07-01").unwrap();
+    let end = rustgis_data::time::parse_text("2008-07-03").unwrap();
+    let mut slider = rustgis_map::time::TimeSlider::spanning(start, end);
+    slider.unit = rustgis_data::time::Unit::Day;
+    slider.format = "MMMM DD, YYYY".into();
+    map.time = Some(slider);
+    let camera = map.camera;
+
+    let _ = crate::take_approximations(&[]);
+    assert_eq!(
+        expand("{timeStart} | {timeEnd} | {timeExtent}", &layout, &info, Some((&map, camera))),
+        "July 01, 2008 | July 02, 2008 | July 01, 2008 – July 02, 2008"
+    );
+    assert!(crate::take_approximations(&[]).is_empty(), "a live slider has no missing-token warning");
+
+    let last = rustgis_data::time::parse_text("2008-07-03").unwrap();
+    let middle = rustgis_data::time::parse_text("2008-07-02T12:00:00Z").unwrap();
+    let slider = map.time.as_mut().unwrap();
+    slider.dates = vec![start, middle, last];
+    slider.current = last;
+    assert_eq!(slider.window(), (last, last + 1.0), "the final irregular date has a 1 ms exclusive end");
+    assert_eq!(
+        expand("{timeStart} | {timeEnd} | {timeExtent}", &layout, &info, Some((&map, camera))),
+        "July 03, 2008 | July 03, 2008 | July 03, 2008 – July 03, 2008"
+    );
+    assert!(crate::take_approximations(&[]).is_empty(), "the final irregular date is a live slider");
+
+    map.time = None;
+    assert_eq!(
+        expand("{timeStart} | {timeEnd} | {timeExtent}", &layout, &info, Some((&map, camera))),
+        "{timeStart} | {timeEnd} | {timeExtent}"
+    );
+    assert_eq!(expand("{timeExtent}", &layout, &info, None), "{timeExtent}");
+    assert_eq!(expand("{timeStart}", &layout, &info, None), "{timeStart}");
+    let notices = crate::take_approximations(&[]);
+    assert_eq!(notices.len(), 2, "one notice per reason");
+    assert!(notices.iter().any(|(_, n)| n.text.contains("time slider is off")));
+    assert!(notices.iter().any(|(_, n)| n.text.contains("no map frame")));
+    assert!(notices.iter().all(|(_, n)| n.loss.is_none()), "no date was substituted");
+}
+
+#[test]
+fn a_long_time_slider_format_stays_written_and_is_not_saved_over() {
+    let layout = Layout::new("Atlas", 100.0, 100.0);
+    let info = PageInfo::default();
+    let mut map = Map::new("World");
+    let start = rustgis_data::time::parse_text("2008-07-01").unwrap();
+    let end = rustgis_data::time::parse_text("2008-07-03").unwrap();
+    let mut slider = rustgis_map::time::TimeSlider::spanning(start, end);
+    slider.unit = rustgis_data::time::Unit::Day;
+    slider.format = format!("{}YYYY", "é".repeat(60));
+    assert_eq!(slider.format.chars().count(), 64);
+    assert!(slider.format.len() > 64, "the boundary is characters, not UTF-8 bytes");
+    map.time = Some(slider);
+    let camera = map.camera;
+
+    let _ = crate::take_approximations(&[]);
+    assert_eq!(expand("{timeStart}", &layout, &info, Some((&map, camera))), format!("{}2008", "é".repeat(60)));
+    assert!(crate::take_approximations(&[]).is_empty(), "a 64-character format expands quietly");
+
+    let too_long = format!("{}YYYY", "é".repeat(61));
+    assert_eq!(too_long.chars().count(), 65);
+    map.time.as_mut().unwrap().format = too_long.clone();
+    let text = "{timeStart} | {timeEnd} | {timeExtent}";
+    assert_eq!(expand(text, &layout, &info, Some((&map, camera))), text);
+    assert_eq!(expand("{timeStart}", &layout, &info, Some((&map, camera))), "{timeStart}");
+    assert_eq!(map.time.as_ref().unwrap().format, too_long, "expansion leaves the stored format unchanged");
+    let notices = crate::take_approximations(&[]);
+    assert_eq!(notices.len(), 1, "one notice for all unexpanded time tokens");
+    assert!(notices[0].1.text.contains("64"), "{notices:?}");
+
+    assert_eq!(expand("{map}", &layout, &info, Some((&map, camera))), "World");
+    assert!(crate::take_approximations(&[]).is_empty(), "text without time tokens stays quiet");
 }
 
 /// A layout prints the date and time on the computer's clock, in its time zone, year first or day

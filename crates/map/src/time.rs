@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 /// The most steps a slider lists (an hourly slider over centuries stops here).
 pub const MAX_STEPS: usize = 20_000;
 
+/// Longest date format set by the slider command or expanded in dynamic text, in characters.
+pub const MAX_FORMAT_CHARS: usize = 64;
+
 /// A map's time slider: the span it covers, where it is, and the window it shows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -124,7 +127,7 @@ impl TimeSlider {
             (time::add(self.current, self.unit, -i64::from(self.before) * k), time::add(self.current, self.unit, i64::from(self.after) * k))
         } else {
             // Irregular dates: the window runs from one listed date to another.
-            let i = self.index();
+            let i = self.index_in(&self.dates);
             let at = |j: i64| self.dates.get(j.clamp(0, self.dates.len() as i64 - 1) as usize).copied();
             let from = at(i as i64 - i64::from(self.before)).unwrap_or(self.current);
             let last = i as i64 + i64::from(self.after);
