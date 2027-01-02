@@ -1026,6 +1026,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::PARQUET_GEOMETRY_COLUMN, command_uses_parquet_geometry_column),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
+    (super::TRACE_NETWORK_FLOW, command_uses_trace_flow),
     ("raster-pmtiles-format", command_uses_raster_pmtiles_format),
     (MODEL_LAYER_LISTS, command_needs_layer_lists),
     ("label-weight", command_weighs_labels),
@@ -4261,6 +4262,19 @@ fn command_uses_dggs_system(id: &str, params: &Value) -> bool {
     })
 }
 
+/// A Trace Network whose flow direction comes from a field. A connected trace doesn't use it.
+fn command_uses_trace_flow(id: &str, params: &Value) -> bool {
+    tool_uses(&["traceNetwork"], id, params, |p| {
+        let connected = p.get("direction").and_then(Value::as_str).is_some_and(|d| d.trim().eq_ignore_ascii_case("connected"));
+        !connected
+            && match p.get("flowField") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(field)) => !field.trim().is_empty(),
+                Some(_) => true,
+            }
+    })
+}
+
 /// An older exporter would ignore the format and write PNG tiles instead.
 fn command_uses_raster_pmtiles_format(id: &str, params: &Value) -> bool {
     tool_uses(&["rasterToPmtiles"], id, params, |p| match p.get("format") {
@@ -7024,6 +7038,37 @@ mod tests {
         assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["dggs-system"]));
     }
 
+    /// A saved Trace Network requires `trace-network-flow` only when a field's direction changes
+    /// what it traces, in every container.
+    #[test]
+    fn a_saved_trace_along_a_flow_field_requires_trace_network_flow() {
+        for (params, needed) in [
+            (json!({}), false),
+            (json!({"flowField": null}), false),
+            (json!({"flowField": "  ", "flowValues": ""}), false),
+            (json!({"flowField": "flowdir", "direction": "connected"}), false),
+            (json!({"flowField": "flowdir", "direction": " Connected "}), false),
+            (json!({"flowField": "flowdir"}), true),
+            (json!({"flowField": "flowdir", "direction": "upstream"}), true),
+        ] {
+            let run = json!({"tool": "traceNetwork", "params": params});
+            for (command, params) in [
+                ("traceNetwork", params.clone()),
+                ("gp.run", run.clone()),
+                ("gp.batch", run.clone()),
+                ("script.run", json!({"script": format!("gp.run {run}")})),
+            ] {
+                assert_eq!(command_uses_trace_flow(command, &params), needed, "{command} {params}");
+            }
+            let steps = vec![ModelStep { tool: "traceNetwork".into(), params: params.clone() }];
+            assert_eq!(model_capabilities(&steps, None).contains(&"trace-network-flow"), needed, "model {params}");
+            assert!(!command_uses_trace_flow("serviceArea", &params));
+        }
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/trace_network_flow.rgis")).unwrap();
+        assert_eq!(fixture.tasks[0].steps[0].params["params"]["flowField"], "flowdir");
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["trace-network-flow"]));
+    }
+
     /// A saved command that sets an SVG as a marker's image requires `svg-markers` as well as
     /// `picture-markers`, in every replayable container: a reader of PNG and JPEG markers only
     /// would refuse the command when it replays. A PNG requires `picture-markers` alone, and an
@@ -7426,6 +7471,7 @@ mod tests {
             ("raster-pmtiles-format", "rasterToPmtiles", json!({"format":"WebP"}), json!({})),
             ("dggs-system", "a5Aggregate", json!({"system": "Hexagon"}), json!({})),
             ("dggs-system", "A5 Grid", json!({"system": "S2"}), json!({"system": null})),
+            ("trace-network-flow", "traceNetwork", json!({"flowField": "flowdir"}), json!({"flowField": " "})),
             ("tabulate-intersection-unit", "tabulateIntersection", json!({"areaUnit": "ac"}), json!({"areaUnit": "km2"})),
             (
                 "tabulate-intersection-empty-zones",
@@ -7542,6 +7588,7 @@ mod tests {
         let chart = json!({"kind": "chart"});
         let samples: Vec<(&[&str], &str, Value)> = vec![
             (&["model-layer-lists"], "model.new", json!({"steps":[{"tool":"merge","params":{"inputs":["First;Second"]}}]})),
+            (&["trace-network-flow"], "traceNetwork", json!({"network": "pipes", "starts": "spill", "flowField": "flowdir"})),
             (&["ascii-grid-crs"], "layer.addData", json!({"path": "grid.asc", "crs": "EPSG:32630"})),
             (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
             (&["scan-exif"], "layer.addData", json!({"path": "photo.jpg", "as": "scan"})),

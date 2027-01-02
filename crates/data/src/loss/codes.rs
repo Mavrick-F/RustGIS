@@ -1381,9 +1381,9 @@ loss_codes! {
     AssumedTravelDirection => (
         "assumed.travel-direction",
         Assumed,
-        "A line's one-way value was not understood, so RustGIS took the line as open both ways.",
-        "Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed).",
-        "Service Area and OD Cost Matrix with a One-Way Field containing values RustGIS does not recognize.",
+        "A line's one-way value or flow direction was not understood, so RustGIS took the line as open both ways.",
+        "Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed). In Trace Network, fill in empty values, list other codes in Flow Values, or set Unknown Flow to left out.",
+        "Service Area and OD Cost Matrix with a One-Way Field containing values RustGIS does not recognize, and Trace Network with lines whose Flow Field is empty or doesn't give a known direction.",
     ),
     DroppedJoin => (
         "dropped.join",

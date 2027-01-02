@@ -1,0 +1,22 @@
+{
+  "format": 2,
+  "requires": ["trace-network-flow"],
+  "name": "A saved trace along a flow field",
+  "maps": [],
+  "active_map": 0,
+  "tasks": [
+    {
+      "name": "Where a spill goes",
+      "steps": [
+        {
+          "title": "Trace",
+          "command": "gp.run",
+          "params": {
+            "tool": "traceNetwork",
+            "params": {"network": "streams", "starts": "spill", "flowField": "flowdir", "flowValues": "1=with, 2=against"}
+          }
+        }
+      ]
+    }
+  ]
+}
