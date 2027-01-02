@@ -3412,6 +3412,46 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     crate::widgets::yield_touch_drag(ui.ctx(), area.id);
 }
 
+/// The most entries the Browser lists of a folder; it says how many more there are.
+const MAX_FOLDER_ENTRIES: usize = 300;
+
+/// The files the Browser's folders list: all that Add Data offers, and the projects, maps, layers
+/// and layouts that open from there.
+fn listed_extensions() -> Vec<&'static str> {
+    let mut exts = crate::add_data_extensions();
+    exts.extend_from_slice(rustgis_engine::data::raster::READ_EXTENSIONS);
+    // A file dialog filters by the last ending only. Of gzipped files, just delimited text opens.
+    exts.retain(|x| *x != "gz");
+    exts.extend(["csv.gz", "tsv.gz", "txt.gz", "dat.gz"]);
+    // A File Geodatabase's folder, listed as data.
+    exts.push("gdb");
+    exts.extend(["rgis", "rgisx", "rgispkg", "rgisfield", "rgismap", "rgismpk", "rgislyr", "rgislayout", "rgissetup"]);
+    exts
+}
+
+/// What the Browser lists of `dir`, folders first: whether it opens as a folder, its name and its
+/// path, and how many entries past [`MAX_FOLDER_ENTRIES`] were left out.
+fn folder_entries(dir: &std::path::Path) -> std::io::Result<(Vec<(bool, String, std::path::PathBuf)>, usize)> {
+    let exts = listed_extensions();
+    let listed = |name: &str| {
+        let name = name.to_lowercase();
+        exts.iter().any(|x| name.strip_suffix(x).is_some_and(|stem| stem.ends_with('.')))
+    };
+    let mut entries: Vec<(bool, String, std::path::PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            // A File Geodatabase's folder is data, listed and added like a file.
+            (e.path().is_dir() && !rustgis_engine::data::source::is_gdb_name(&name), name, e.path())
+        })
+        .filter(|(is_dir, name, _)| !name.starts_with('.') && (*is_dir || listed(name)))
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    let hidden = entries.len().saturating_sub(MAX_FOLDER_ENTRIES);
+    entries.truncate(MAX_FOLDER_ENTRIES);
+    Ok((entries, hidden))
+}
+
 fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let dir = app
         .table
@@ -3428,72 +3468,11 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         ui.label(egui::RichText::new(dir.display().to_string()).small().weak());
     });
-    let Ok(rd) = std::fs::read_dir(&dir) else {
+    let Ok((entries, hidden)) = folder_entries(&dir) else {
         ui.label(egui::RichText::new(tl!("Can't read this folder")).small().weak());
         return;
     };
-    let mut entries: Vec<(bool, String, std::path::PathBuf)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            // A File Geodatabase's folder is data, listed and added like a file.
-            (e.path().is_dir() && !rustgis_engine::data::source::is_gdb_name(&name), name, e.path())
-        })
-        .filter(|(d, n, _)| {
-            !n.starts_with('.')
-                && (*d
-                    || [
-                        "geojson",
-                        "json",
-                        "csv",
-                        "tsv",
-                        "txt",
-                        "dat",
-                        "csv.gz",
-                        "tsv.gz",
-                        "txt.gz",
-                        "dat.gz",
-                        "shp",
-                        "tif",
-                        "tiff",
-                        "asc",
-                        "grb",
-                        "grib",
-                        "grb2",
-                        "grib2",
-                        "hdf",
-                        // A GrADS descriptor, read with the data file it names (#3888).
-                        "ctl",
-                        // A File Geodatabase's folder, listed as data above.
-                        "gdb",
-                        // Databases holding several layers, which ask which to add (#934).
-                        "gpkg",
-                        "duckdb",
-                        "ddb",
-                        // ArcGIS packages, unpacked and their data added (#4159).
-                        "ppkx",
-                        "mpkx",
-                        "lpkx",
-                        "mpk",
-                        "lpk",
-                        "rgis",
-                        "rgisx",
-                        "rgispkg",
-                        "rgisfield",
-                        "rgismap",
-                        "rgismpk",
-                        "rgislyr",
-                        "rgislayout",
-                        "rgissetup",
-                    ]
-                    .iter()
-                    // SRTM height tiles and DTED.
-                    .chain(rustgis_engine::data::raster::ELEVATION_EXTENSIONS.iter())
-                    .any(|x| n.to_lowercase().ends_with(&format!(".{x}"))))
-        })
-        .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-    for (is_dir, name, path) in entries.into_iter().take(300) {
+    for (is_dir, name, path) in entries {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             let icon = if is_dir {
@@ -3522,6 +3501,9 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
             }
         });
+    }
+    if hidden > 0 {
+        ui.label(egui::RichText::new(crate::i18n::fmt("{n} more not shown.", &[("n", &hidden.to_string())])).small().weak());
     }
 }
 
@@ -11861,6 +11843,66 @@ pub(crate) fn layout_menu(app: &mut RustGisApp, ui: &mut Ui, n: &str) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The Browser pane with the folder `dir` open, in the whole window.
+    fn browsing(dir: &std::path::Path) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = RustGisApp::with_sample();
+        app.ui.left = Some(LeftPane::Catalog);
+        app.table.folder = Some(dir.to_path_buf());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(1280.0, 2000.0))
+            .with_max_steps(64)
+            .with_context_setup(|ctx| crate::theme::install_fonts(ctx, &[], None))
+            .build_ui_state(|ui, app: &mut RustGisApp| app.ui(ui), app);
+        h.run_steps(4);
+        h
+    }
+
+    /// The Browser's folders list every kind of file Add Data offers, so the two can't differ, with
+    /// the projects and items that open from there, and nothing else (#6625).
+    #[test]
+    fn the_browsers_folders_list_what_add_data_offers() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("parcels.gdb")).unwrap();
+        std::fs::create_dir(dir.path().join("2026")).unwrap();
+        let mut offered = crate::add_data_extensions();
+        offered.retain(|ext| *ext != "gz");
+        offered.extend(["png", "csv.gz", "tsv.gz", "txt.gz", "dat.gz", "rgis", "rgismap", "rgislayout"]);
+        offered.sort();
+        offered.dedup();
+        for ext in &offered {
+            std::fs::write(dir.path().join(format!("a {ext} file.{ext}")), "").unwrap();
+        }
+        for other in ["notes.docx", "png", ".hidden.tif", "backup.tar.gz", "SCAN.PNG"] {
+            std::fs::write(dir.path().join(other), "").unwrap();
+        }
+        let h = browsing(dir.path());
+        for ext in &offered {
+            assert!(h.query_by_label(&format!("a {ext} file.{ext}")).is_some(), ".{ext} isn't listed");
+        }
+        for name in ["parcels.gdb", "2026", "SCAN.PNG"] {
+            assert!(h.query_by_label(name).is_some(), "{name} isn't listed");
+        }
+        for name in ["notes.docx", "png", ".hidden.tif", "backup.tar.gz"] {
+            assert!(h.query_by_label(name).is_none(), "{name} is listed");
+        }
+        assert!(h.query_by_label_contains("more not shown").is_none());
+    }
+
+    /// A folder with more entries than the Browser lists says how many it left out (#6625).
+    #[test]
+    fn the_browsers_folders_say_how_many_entries_arent_shown() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..MAX_FOLDER_ENTRIES + 2 {
+            std::fs::write(dir.path().join(format!("IMG_{i:04}.jpg")), "").unwrap();
+        }
+        let h = browsing(dir.path());
+        assert!(h.query_by_label("IMG_0299.jpg").is_some());
+        assert!(h.query_by_label("IMG_0300.jpg").is_none());
+        assert!(h.query_by_label("2 more not shown.").is_some());
+    }
 
     #[test]
     fn lidar_grid_leaves_the_reference_optional_even_with_an_active_raster() {

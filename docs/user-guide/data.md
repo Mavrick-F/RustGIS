@@ -1344,7 +1344,9 @@ Data Sources** also opens it) gathers the places data comes from:
   connections with one address. The name is the connection's when the dataset was added:
   renaming a connection changes it only when something is added from it again. An add that
   fails, or is cancelled before it lands, isn't listed.
-- **Folders**: the folders connected to the Browser (**Add Folder…**; desktop).
+- **Folders**: the folders connected to the Browser (**Add Folder…**; desktop). The Browser lists the
+  files in them that Add Data offers, and projects, up to 300 entries a folder, and says how many
+  more there are.
 - **Connections**: named services, databases, STAC APIs and S3 endpoints, organised by optional
   groups. **New Connection ▾** opens a kind-specific form. Click a connection to open it: its
   datasets are listed under it, a level at a time as you open its folders, with **Refresh**
